@@ -92,6 +92,8 @@ namespace BatteryTray
         [DllImport("hid.dll", CharSet = CharSet.Unicode)]
         public static extern bool HidD_GetProductString(SafeFileHandle h, StringBuilder sb, int bufferBytes);
 
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CancelIoEx(SafeFileHandle h, IntPtr overlapped);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);
 
@@ -302,7 +304,7 @@ namespace BatteryTray
     {
         public string Path;
         public ushort Vid, Pid, UsagePage, Usage;
-        public int FeatureLen;
+        public int FeatureLen, InputLen;
         public string Product;
     }
 
@@ -376,6 +378,7 @@ namespace BatteryTray
                         info.Usage = caps[0];
                         info.UsagePage = caps[1];
                         info.FeatureLen = caps[4];
+                        info.InputLen = caps[2];
                         info.Product = product;
                         list.Add(info);
                     }
@@ -391,7 +394,7 @@ namespace BatteryTray
     {
         const ushort RazerVid = 0x1532;
         const int ReportLen = 91; // report id + 90 byte Razer packet
-        static readonly byte[] TransactionIds = { 0x1F, 0x3F, 0xFF, 0x08 };
+        static readonly byte[] TransactionIds = { 0x1F, 0x3F, 0xFF, 0x9F, 0x08 };
         static Dictionary<string, byte> knownTid = new Dictionary<string, byte>();
 
         // Sends one Razer command (class 0x07 = power) and returns the response, or null.
@@ -466,6 +469,99 @@ namespace BatteryTray
                     }
                 }
                 catch (Exception ex) { Util.Log("Razer " + info.Product + ": " + ex.Message); }
+            }
+            return results;
+        }
+    }
+
+    // ------------------------------------------------------------------ source 4: DualSense controllers (USB or Bluetooth)
+    static class DualSenseReader
+    {
+        const ushort SonyVid = 0x054C;
+        const uint FILE_FLAG_OVERLAPPED = 0x40000000;
+
+        static bool IsDualSense(HidInfo i)
+        {
+            return i.Vid == SonyVid && (i.Pid == 0x0CE6 || i.Pid == 0x0DF2) && i.UsagePage == 0x0001 && i.Usage == 0x0005 && i.InputLen > 0;
+        }
+
+        static int ReadOne(FileStream fs, SafeFileHandle h, byte[] buf, int timeoutMs)
+        {
+            IAsyncResult ar = fs.BeginRead(buf, 0, buf.Length, null, null);
+            if (!ar.AsyncWaitHandle.WaitOne(timeoutMs))
+            {
+                Native.CancelIoEx(h, IntPtr.Zero);
+                try { fs.EndRead(ar); } catch { }
+                return 0;
+            }
+            return fs.EndRead(ar);
+        }
+
+        // Returns the controller's status byte (low nibble = level, high nibble = charge state), or -1.
+        static int ReadStatus(HidInfo info, out string how)
+        {
+            how = "";
+            SafeFileHandle h = Native.CreateFile(info.Path, Native.GENERIC_READ | Native.GENERIC_WRITE,
+                Native.FILE_SHARE_READ | Native.FILE_SHARE_WRITE, IntPtr.Zero, Native.OPEN_EXISTING, FILE_FLAG_OVERLAPPED, IntPtr.Zero);
+            if (h.IsInvalid)
+            {
+                h.Dispose();
+                how = "could not open (another app may have it exclusively)";
+                return -1;
+            }
+            using (h)
+            using (var fs = new FileStream(h, FileAccess.Read, 1, true))
+            {
+                bool askedForFullReports = false;
+                for (int i = 0; i < 12; i++)
+                {
+                    byte[] buf = new byte[info.InputLen];
+                    int n = ReadOne(fs, h, buf, 400);
+                    if (n > 0 && buf[0] == 0x01 && info.InputLen == 64) { how = "usb"; return buf[53]; }
+                    if (n > 0 && buf[0] == 0x31 && info.InputLen >= 78) { how = "bluetooth"; return buf[54]; }
+                    if (!askedForFullReports)
+                    {
+                        // Over Bluetooth the controller starts in a basic mode without battery data.
+                        // Reading feature report 0x05 switches it to full reports, the same thing Steam and DS4Windows do.
+                        askedForFullReports = true;
+                        if (info.FeatureLen > 0)
+                        {
+                            byte[] f = new byte[info.FeatureLen];
+                            f[0] = 0x05;
+                            Native.HidD_GetFeature(h, f, f.Length);
+                        }
+                    }
+                }
+                how = "no battery report seen";
+                return -1;
+            }
+        }
+
+        public static List<Reading> Read(List<HidInfo> all, StringBuilder diag)
+        {
+            var results = new List<Reading>();
+            foreach (HidInfo info in all)
+            {
+                if (!IsDualSense(info)) continue;
+                string how;
+                int status = -1;
+                try { status = ReadStatus(info, out how); }
+                catch (Exception ex) { how = "error " + ex.Message; }
+                if (diag != null) diag.AppendLine(string.Format("{0:X4} in={1} feat={2}: {3} status={4}", info.Pid, info.InputLen, info.FeatureLen, how, status < 0 ? "none" : status.ToString("X2")));
+                if (status < 0) continue;
+
+                int level = status & 0x0F;
+                int state = (status >> 4) & 0x0F;
+                var r = new Reading();
+                if (state == 0x0 || state == 0x1) { r.Percent = Math.Min(level * 10 + 5, 100); r.Charging = state == 0x1; }
+                else if (state == 0x2) { r.Percent = 100; }
+                else continue;
+                r.Key = "ds:" + info.Path.ToLowerInvariant();
+                r.Name = info.Pid == 0x0DF2 ? "DualSense Edge" : "DualSense";
+                r.Kind = Kind.Controller;
+                r.Seen = DateTime.Now;
+                r.Ttl = TimeSpan.FromMinutes(3);
+                results.Add(r);
             }
             return results;
         }
@@ -581,7 +677,33 @@ namespace BatteryTray
             List<HidInfo> all = new List<HidInfo>();
             try { all = Hid.Enumerate(delegate (ushort v) { return true; }); } catch (Exception ex) { sb.AppendLine("error: " + ex.Message); }
             foreach (HidInfo h in all)
-                sb.AppendLine(string.Format("{0:X4} {1:X4} page={2:X4} usage={3:X4} feat={4} \"{5}\"", h.Vid, h.Pid, h.UsagePage, h.Usage, h.FeatureLen, h.Product));
+            {
+                string mi = "";
+                int p = h.Path.IndexOf("mi_", StringComparison.OrdinalIgnoreCase);
+                if (p >= 0 && h.Path.Length >= p + 5) mi = " mi=" + h.Path.Substring(p + 3, 2);
+                sb.AppendLine(string.Format("{0:X4} {1:X4} page={2:X4} usage={3:X4} in={4} feat={5}{6} \"{7}\"", h.Vid, h.Pid, h.UsagePage, h.Usage, h.InputLen, h.FeatureLen, mi, h.Product));
+            }
+
+            sb.AppendLine();
+            sb.AppendLine("== DualSense probes");
+            try { DualSenseReader.Read(all, sb); } catch (Exception ex) { sb.AppendLine("error: " + ex.Message); }
+
+            sb.AppendLine();
+            sb.AppendLine("== Razer headset read-only probe (feature report 0, nothing is sent)");
+            foreach (HidInfo h in all)
+            {
+                if (h.Vid != 0x1532 || h.FeatureLen == 0 || h.FeatureLen == 91) continue;
+                try
+                {
+                    using (SafeFileHandle fh = Hid.Open(h.Path))
+                    {
+                        byte[] resp = new byte[h.FeatureLen];
+                        bool got = Native.HidD_GetFeature(fh, resp, resp.Length);
+                        sb.AppendLine(string.Format("{0:X4} page={1:X4} feat={2}: got={3}({4}) {5}", h.Pid, h.UsagePage, h.FeatureLen, got, Marshal.GetLastWin32Error(), Hex(resp, 0, 24)));
+                    }
+                }
+                catch (Exception ex) { sb.AppendLine(h.Pid.ToString("X4") + ": error " + ex.Message); }
+            }
 
             sb.AppendLine();
             sb.AppendLine("== Razer probes");
@@ -874,17 +996,18 @@ namespace BatteryTray
                 var fresh = new List<Reading>();
                 try { fresh.AddRange(BluetoothReader.Read()); } catch (Exception ex) { Util.Log("Bluetooth: " + ex.Message); }
 
-                // HID devices every 2 minutes (they can be slower to answer)
-                if (tick % 2 == 0)
+                try
                 {
-                    try
+                    List<HidInfo> hids = Hid.Enumerate(delegate (ushort vid) { return vid == 0x1532 || vid == 0x054C || YunziiReader.IsVendor(vid); });
+                    fresh.AddRange(DualSenseReader.Read(hids, null)); // every minute, it is instant
+                    if (tick % 2 == 0)
                     {
-                        List<HidInfo> hids = Hid.Enumerate(delegate (ushort vid) { return vid == 0x1532 || YunziiReader.IsVendor(vid); });
+                        // Razer and YUNZII every 2 minutes (they are slower to answer)
                         fresh.AddRange(RazerReader.Read(hids));
                         fresh.AddRange(YunziiReader.Read(hids));
                     }
-                    catch (Exception ex) { Util.Log("HID: " + ex.Message); }
                 }
+                catch (Exception ex) { Util.Log("HID: " + ex.Message); }
                 tick++;
                 ui.BeginInvoke((MethodInvoker)delegate { Apply(fresh); });
             }

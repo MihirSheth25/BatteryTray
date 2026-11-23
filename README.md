@@ -9,6 +9,7 @@ without keeping Razer Synapse or the YUNZII Driver open.
 | --- | --- |
 | Razer wireless mice and keyboards | Razer HID power command (class `0x07`, id `0x80`) |
 | YUNZII 2.4 GHz receivers | Receiver status query (`0xF7` feature report) |
+| Sony DualSense (USB or Bluetooth) | Status byte in the controller's input report |
 | Bluetooth devices | The battery value Windows keeps for the device |
 
 ## Build
