@@ -12,6 +12,7 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -103,6 +104,18 @@ namespace BatteryTray
         public static extern bool DestroyIcon(IntPtr h);
         [DllImport("dwmapi.dll")]
         public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential)]
+        public struct NOTIFYICONIDENTIFIER { public int cbSize; public IntPtr hWnd; public int uID; public Guid guidItem; }
+        [DllImport("shell32.dll")]
+        public static extern int Shell_NotifyIconGetRect(ref NOTIFYICONIDENTIFIER id, out RECT rect);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr FindWindow(string cls, string title);
+        [DllImport("user32.dll")]
+        public static extern bool GetWindowRect(IntPtr h, out RECT r);
+        [DllImport("user32.dll")]
+        public static extern bool IsWindowVisible(IntPtr h);
         [DllImport("psapi.dll")]
         public static extern bool EmptyWorkingSet(IntPtr process);
     }
@@ -127,9 +140,22 @@ namespace BatteryTray
         public static Color LevelColor(int pct)
         {
             if (pct < 0) return Color.FromArgb(140, 140, 140);
-            if (pct < 20) return Color.FromArgb(248, 81, 73);
-            if (pct < 50) return Color.FromArgb(227, 179, 65);
-            return Color.FromArgb(63, 185, 80);
+            if (pct < 20) return Color.FromArgb(255, 69, 58);   // iOS red
+            if (pct < 50) return Color.FromArgb(255, 204, 0);   // iOS yellow
+            return Color.FromArgb(48, 209, 88);                 // iOS green
+        }
+
+        // Lightning bolt outline in a 0..1 box, scaled into r.
+        public static GraphicsPath Bolt(RectangleF r)
+        {
+            PointF[] u = {
+                new PointF(0.62f, 0.00f), new PointF(0.10f, 0.58f), new PointF(0.45f, 0.58f),
+                new PointF(0.36f, 1.00f), new PointF(0.90f, 0.40f), new PointF(0.55f, 0.40f) };
+            var pts = new PointF[u.Length];
+            for (int i = 0; i < u.Length; i++) pts[i] = new PointF(r.X + u[i].X * r.Width, r.Y + u[i].Y * r.Height);
+            var path = new GraphicsPath();
+            path.AddPolygon(pts);
+            return path;
         }
 
         public static void Log(string msg)
@@ -832,14 +858,40 @@ namespace BatteryTray
             Invalidate();
         }
 
-        public void ShowNearTray()
+        // anchor = the tray icon, or the whole "show hidden icons" flyout when the icon lives there
+        public void ShowNear(Rectangle anchor)
         {
-            Rectangle wa = Screen.FromPoint(Cursor.Position).WorkingArea;
-            Rectangle b = Screen.FromPoint(Cursor.Position).Bounds;
-            int x = wa.Right - Width - Px(12);
-            int y = wa.Bottom - Height - Px(12);
-            if (wa.Top > b.Top) y = wa.Top + Px(12);     // taskbar on top
-            if (wa.Left > b.Left) x = wa.Left + Px(12);   // taskbar on left
+            Point mid = new Point(anchor.Left + anchor.Width / 2, anchor.Top + anchor.Height / 2);
+            Screen scr = Screen.FromPoint(mid);
+            Rectangle wa = scr.WorkingArea, b = scr.Bounds;
+            int gap = Px(10);
+            int x, y;
+            if (wa.Bottom < b.Bottom)          // taskbar at the bottom (normal)
+            {
+                x = mid.X - Width / 2;
+                y = anchor.Top - Height - gap;
+                if (y < wa.Top + gap)          // no room above: sit beside the flyout instead
+                {
+                    y = wa.Bottom - Height - gap;
+                    x = anchor.Left - Width - gap;
+                }
+            }
+            else if (wa.Top > b.Top)           // taskbar at the top
+            {
+                x = mid.X - Width / 2;
+                y = anchor.Bottom + gap;
+                if (y + Height > wa.Bottom - gap) { y = wa.Top + gap; x = anchor.Left - Width - gap; }
+            }
+            else if (wa.Left > b.Left)         // taskbar on the left
+            {
+                x = anchor.Right + gap; y = mid.Y - Height / 2;
+            }
+            else                               // taskbar on the right
+            {
+                x = anchor.Left - Width - gap; y = mid.Y - Height / 2;
+            }
+            x = Math.Max(wa.Left + gap, Math.Min(x, wa.Right - Width - gap));
+            y = Math.Max(wa.Top + gap, Math.Min(y, wa.Bottom - Height - gap));
             Location = new Point(x, y);
             Show();
             Activate();
@@ -901,6 +953,14 @@ namespace BatteryTray
             {
                 Color c = Util.LevelColor(r.Stale ? -1 : r.Percent);
                 using (var b = new SolidBrush(dim)) g.DrawString(Glyph(r.Kind), glyphFont, b, Px(14), y + Px(9));
+                if (r.Charging)
+                {
+                    // small bolt badge at the bottom right of the device icon
+                    float cx = Px(36), cy = y + Px(32), rad = Px(7);
+                    using (var b = new SolidBrush(BackColor)) g.FillEllipse(b, cx - rad, cy - rad, rad * 2, rad * 2);
+                    using (var path = Util.Bolt(new RectangleF(cx - Px(4), cy - Px(5.5f), Px(8), Px(11))))
+                    using (var b = new SolidBrush(Util.LevelColor(100))) g.FillPath(b, path);
+                }
                 float textX = Px(50);
                 float right = ClientSize.Width - Px(16);
 
@@ -909,8 +969,7 @@ namespace BatteryTray
                 using (var b = new SolidBrush(r.Stale ? dim : fg)) g.DrawString(pct, pctFont, b, right - psz.Width, y + Px(6));
 
                 string sub = null;
-                if (r.Charging) sub = "charging";
-                else if (r.Stale) sub = "asleep, last seen " + r.Seen.ToString("h:mm tt");
+                if (r.Stale) sub = "asleep, last seen " + r.Seen.ToString("h:mm tt");
                 string name = r.Name;
                 using (var b = new SolidBrush(fg)) g.DrawString(name, nameFont, b, new RectangleF(textX, y + Px(6), right - psz.Width - textX - Px(6), Px(20)), new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap });
                 if (sub != null) using (var b = new SolidBrush(dim)) g.DrawString(sub, smallFont, b, textX + g.MeasureString(name, nameFont).Width + Px(2), y + Px(8));
@@ -964,7 +1023,7 @@ namespace BatteryTray
             tray = new NotifyIcon();
             tray.ContextMenuStrip = menu;
             tray.Text = "Battery: checking...";
-            SetIcon(-1);
+            SetIcon(-1, false);
             tray.Visible = true;
             tray.MouseUp += delegate (object sender, MouseEventArgs e)
             {
@@ -972,7 +1031,7 @@ namespace BatteryTray
                 if (popup.Visible) { popup.Hide(); return; }
                 if ((DateTime.Now - popup.LastHidden).TotalMilliseconds < 300) return; // click that just closed it
                 popup.SetItems(Sorted(), lastUpdate);
-                popup.ShowNearTray();
+                popup.ShowNear(TrayAnchor());
             };
 
             timer = new System.Threading.Timer(Poll, null, 500, 60000);
@@ -1042,10 +1101,11 @@ namespace BatteryTray
             List<Reading> list = Sorted();
 
             int lowest = -1;
+            bool lowestCharging = false;
             var tip = new StringBuilder();
             foreach (Reading r in list)
             {
-                if (!r.Stale && r.Percent >= 0 && (lowest < 0 || r.Percent < lowest)) lowest = r.Percent;
+                if (!r.Stale && r.Percent >= 0 && (lowest < 0 || r.Percent < lowest)) { lowest = r.Percent; lowestCharging = r.Charging; }
                 string part = ShortName(r.Name) + " " + (r.Percent < 0 ? "--" : r.Percent + "%");
                 if (tip.Length + part.Length + 2 <= 63) { if (tip.Length > 0) tip.Append(", "); tip.Append(part); }
 
@@ -1061,7 +1121,7 @@ namespace BatteryTray
                 }
             }
             tray.Text = tip.Length > 0 ? tip.ToString() : "No battery devices found";
-            SetIcon(lowest);
+            SetIcon(lowest, lowestCharging);
             if (popup.Visible) popup.SetItems(list, lastUpdate);
             try { Native.EmptyWorkingSet(Process.GetCurrentProcess().Handle); } catch { }
         }
@@ -1112,42 +1172,117 @@ namespace BatteryTray
             catch { return false; }
         }
 
-        // Tray icon: a battery filled to the lowest level among your devices, colored green / amber / red.
-        // Drawn on whole pixels so it stays sharp at 16 px.
-        void SetIcon(int lowest)
+        // Where the tray icon is on screen. If it sits in the "show hidden icons" flyout,
+        // return the whole flyout so the panel opens above it instead of covering it.
+        Rectangle TrayAnchor()
+        {
+            Rectangle icon = Rectangle.Empty;
+            try
+            {
+                FieldInfo wf = typeof(NotifyIcon).GetField("window", BindingFlags.NonPublic | BindingFlags.Instance);
+                FieldInfo idf = typeof(NotifyIcon).GetField("id", BindingFlags.NonPublic | BindingFlags.Instance);
+                NativeWindow nw = wf == null ? null : wf.GetValue(tray) as NativeWindow;
+                if (nw != null && idf != null)
+                {
+                    var nid = new Native.NOTIFYICONIDENTIFIER();
+                    nid.cbSize = Marshal.SizeOf(typeof(Native.NOTIFYICONIDENTIFIER));
+                    nid.hWnd = nw.Handle;
+                    nid.uID = (int)idf.GetValue(tray);
+                    Native.RECT r;
+                    if (Native.Shell_NotifyIconGetRect(ref nid, out r) == 0)
+                        icon = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+                }
+            }
+            catch { }
+            if (icon.Width <= 0) { Point c = Cursor.Position; icon = new Rectangle(c.X - 8, c.Y - 8, 16, 16); }
+
+            Point mid = new Point(icon.Left + icon.Width / 2, icon.Top + icon.Height / 2);
+            foreach (string cls in new[] { "TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow" })
+            {
+                IntPtr h = Native.FindWindow(cls, null);
+                Native.RECT fr;
+                if (h != IntPtr.Zero && Native.IsWindowVisible(h) && Native.GetWindowRect(h, out fr))
+                {
+                    Rectangle f = Rectangle.FromLTRB(fr.Left, fr.Top, fr.Right, fr.Bottom);
+                    if (f.Contains(mid)) return f;
+                }
+            }
+            return icon;
+        }
+
+        static GraphicsPath RoundRect(RectangleF r, float rad)
+        {
+            var p = new GraphicsPath();
+            float d = Math.Min(rad * 2, Math.Min(r.Width, r.Height));
+            if (d <= 0) { p.AddRectangle(r); return p; }
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        // iPhone style tray icon: rounded battery filled to the lowest device's level,
+        // colored green / yellow / red, with a bolt when that device is charging.
+        // Drawn 4x larger and scaled down so the rounded edges stay smooth.
+        void SetIcon(int lowest, bool charging)
         {
             int size = SystemInformation.SmallIconSize.Width;
+            const int k = 4;
+            int S = size * k;
+            using (var big = new Bitmap(S, S))
             using (var bmp = new Bitmap(size, size))
             using (Graphics g = Graphics.FromImage(bmp))
             {
+                using (Graphics gb = Graphics.FromImage(big))
+                {
+                    gb.Clear(Color.Transparent);
+                    gb.SmoothingMode = SmoothingMode.AntiAlias;
+                    bool light = LightTaskbar();
+                    Color baseCol = light ? Color.FromArgb(0, 0, 0) : Color.FromArgb(255, 255, 255);
+                    Color outline = Color.FromArgb(lowest < 0 ? 110 : 150, baseCol);
+
+                    float stroke = S * 0.075f;
+                    float bodyW = S * 0.84f, bodyH = S * 0.50f;
+                    float tipW = S * 0.075f, tipH = S * 0.20f, tipGap = S * 0.025f;
+                    float x0 = (S - (bodyW + tipGap + tipW)) / 2f, y0 = (S - bodyH) / 2f;
+                    var body = new RectangleF(x0 + stroke / 2, y0 + stroke / 2, bodyW - stroke, bodyH - stroke);
+
+                    using (var pen = new Pen(outline, stroke))
+                    using (var path = RoundRect(body, bodyH * 0.30f))
+                        gb.DrawPath(pen, path);
+                    using (var b = new SolidBrush(outline))
+                    using (var tip = RoundRect(new RectangleF(x0 + bodyW + tipGap, (S - tipH) / 2f, tipW, tipH), tipW / 2f))
+                        gb.FillPath(b, tip);
+
+                    if (lowest > 0)
+                    {
+                        float inset = stroke + S * 0.045f;
+                        float iw = bodyW - 2 * inset, ih = bodyH - 2 * inset;
+                        float fw = Math.Max(ih * 0.6f, iw * Math.Min(100, lowest) / 100f);
+                        using (var b = new SolidBrush(Util.LevelColor(lowest)))
+                        using (var fill = RoundRect(new RectangleF(x0 + inset, y0 + inset, fw, ih), ih * 0.28f))
+                            gb.FillPath(b, fill);
+                    }
+
+                    if (charging && lowest >= 0)
+                    {
+                        // bolt in the middle with a transparent "cut out" edge, like iOS
+                        var br = new RectangleF(x0 + bodyW / 2f - bodyH * 0.30f, y0 + bodyH * 0.02f, bodyH * 0.60f, bodyH * 0.96f);
+                        using (var bolt = Util.Bolt(br))
+                        {
+                            gb.CompositingMode = CompositingMode.SourceCopy;
+                            using (var cut = new Pen(Color.Transparent, S * 0.06f)) gb.DrawPath(cut, bolt);
+                            gb.CompositingMode = CompositingMode.SourceOver;
+                            using (var b = new SolidBrush(baseCol)) gb.FillPath(b, bolt);
+                        }
+                    }
+                }
                 g.Clear(Color.Transparent);
-                g.SmoothingMode = SmoothingMode.None;
-
-                Color outline = lowest < 0 ? Color.FromArgb(150, 150, 150)
-                              : (LightTaskbar() ? Color.FromArgb(32, 32, 32) : Color.FromArgb(235, 235, 235));
-                int t = Math.Max(1, (int)Math.Round(size / 14f));          // outline thickness
-                int tipW = Math.Max(2, (int)Math.Round(size * 0.10f));
-                int bodyW = size - tipW;
-                int bodyH = (int)Math.Round(size * 0.58f);
-                int x0 = 0, y0 = (size - bodyH) / 2;
-                int tipH = Math.Max(2, (int)Math.Round(bodyH * 0.45f));
-
-                using (var b = new SolidBrush(outline))
-                {
-                    g.FillRectangle(b, x0, y0, bodyW, t);
-                    g.FillRectangle(b, x0, y0 + bodyH - t, bodyW, t);
-                    g.FillRectangle(b, x0, y0, t, bodyH);
-                    g.FillRectangle(b, x0 + bodyW - t, y0, t, bodyH);
-                    g.FillRectangle(b, x0 + bodyW, y0 + (bodyH - tipH) / 2, tipW, tipH);
-                }
-                if (lowest > 0)
-                {
-                    int inset = t + 1;
-                    int iw = bodyW - 2 * inset, ih = bodyH - 2 * inset;
-                    int fw = Math.Max(1, (int)Math.Round(iw * Math.Min(100, lowest) / 100f));
-                    using (var b = new SolidBrush(Util.LevelColor(lowest)))
-                        g.FillRectangle(b, x0 + inset, y0 + inset, fw, ih);
-                }
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.DrawImage(big, new Rectangle(0, 0, size, size));
                 IntPtr h2 = bmp.GetHicon();
                 Icon old = tray.Icon;
                 tray.Icon = Icon.FromHandle(h2);
