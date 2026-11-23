@@ -1099,7 +1099,21 @@ namespace BatteryTray
             return list;
         }
 
-        // Tray icon: the lowest battery number among your devices, colored green / amber / red.
+        static bool LightTaskbar()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", false))
+                {
+                    object v = k == null ? null : k.GetValue("SystemUsesLightTheme");
+                    return v is int && (int)v == 1;
+                }
+            }
+            catch { return false; }
+        }
+
+        // Tray icon: a battery filled to the lowest level among your devices, colored green / amber / red.
+        // Drawn on whole pixels so it stays sharp at 16 px.
         void SetIcon(int lowest)
         {
             int size = SystemInformation.SmallIconSize.Width;
@@ -1107,38 +1121,32 @@ namespace BatteryTray
             using (Graphics g = Graphics.FromImage(bmp))
             {
                 g.Clear(Color.Transparent);
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-                Color c = Util.LevelColor(lowest);
-                if (lowest < 0)
+                g.SmoothingMode = SmoothingMode.None;
+
+                Color outline = lowest < 0 ? Color.FromArgb(150, 150, 150)
+                              : (LightTaskbar() ? Color.FromArgb(32, 32, 32) : Color.FromArgb(235, 235, 235));
+                int t = Math.Max(1, (int)Math.Round(size / 14f));          // outline thickness
+                int tipW = Math.Max(2, (int)Math.Round(size * 0.10f));
+                int bodyW = size - tipW;
+                int bodyH = (int)Math.Round(size * 0.58f);
+                int x0 = 0, y0 = (size - bodyH) / 2;
+                int tipH = Math.Max(2, (int)Math.Round(bodyH * 0.45f));
+
+                using (var b = new SolidBrush(outline))
                 {
-                    // simple battery outline when nothing is known yet
-                    float w = size * 0.8f, h = size * 0.45f, x = (size - w) / 2f - 1, y = (size - h) / 2f;
-                    using (var pen = new Pen(c, Math.Max(1f, size / 12f))) g.DrawRectangle(pen, x, y, w, h);
-                    using (var b = new SolidBrush(c)) g.FillRectangle(b, x + w, y + h * 0.3f, size / 12f + 1, h * 0.4f);
+                    g.FillRectangle(b, x0, y0, bodyW, t);
+                    g.FillRectangle(b, x0, y0 + bodyH - t, bodyW, t);
+                    g.FillRectangle(b, x0, y0, t, bodyH);
+                    g.FillRectangle(b, x0 + bodyW - t, y0, t, bodyH);
+                    g.FillRectangle(b, x0 + bodyW, y0 + (bodyH - tipH) / 2, tipW, tipH);
                 }
-                else
+                if (lowest > 0)
                 {
-                    // draw the number as a path and scale it so it always fills the icon without clipping
-                    string text = lowest.ToString();
-                    using (var path = new GraphicsPath())
-                    using (var fam = new FontFamily("Segoe UI"))
-                    using (var b = new SolidBrush(c))
-                    {
-                        path.AddString(text, fam, (int)FontStyle.Bold, 100f, new PointF(0, 0), StringFormat.GenericTypographic);
-                        RectangleF r = path.GetBounds();
-                        float pad = size * 0.04f;
-                        float scale = Math.Min((size - 2 * pad) / r.Width, (size - 2 * pad) / r.Height);
-                        if (text.Length <= 2) scale = Math.Min(scale, (size * 0.78f) / r.Height);
-                        using (var m = new Matrix())
-                        {
-                            m.Translate(size / 2f, size / 2f);
-                            m.Scale(scale, scale);
-                            m.Translate(-(r.X + r.Width / 2f), -(r.Y + r.Height / 2f));
-                            path.Transform(m);
-                        }
-                        g.FillPath(b, path);
-                    }
+                    int inset = t + 1;
+                    int iw = bodyW - 2 * inset, ih = bodyH - 2 * inset;
+                    int fw = Math.Max(1, (int)Math.Round(iw * Math.Min(100, lowest) / 100f));
+                    using (var b = new SolidBrush(Util.LevelColor(lowest)))
+                        g.FillRectangle(b, x0 + inset, y0 + inset, fw, ih);
                 }
                 IntPtr h2 = bmp.GetHicon();
                 Icon old = tray.Icon;
