@@ -985,12 +985,6 @@ namespace BatteryTray
             Color track = glass ? Color.FromArgb(45, 255, 255, 255) : Color.FromArgb(60, 60, 60);
 
             using (var b = new SolidBrush(fg)) g.DrawString("Battery", titleFont, b, Px(16), Px(14));
-            string upd = updated == DateTime.MinValue ? "checking..." : "updated " + updated.ToString("h:mm tt");
-            using (var b = new SolidBrush(dim))
-            {
-                SizeF sz = g.MeasureString(upd, smallFont);
-                g.DrawString(upd, smallFont, b, ClientSize.Width - Px(16) - sz.Width, Px(17));
-            }
 
             float y = Px(52);
             if (items.Count == 0)
