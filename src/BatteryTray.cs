@@ -116,6 +116,10 @@ namespace BatteryTray
         public static extern bool GetWindowRect(IntPtr h, out RECT r);
         [DllImport("user32.dll")]
         public static extern bool IsWindowVisible(IntPtr h);
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MARGINS { public int Left, Right, Top, Bottom; }
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref MARGINS m);
         [DllImport("psapi.dll")]
         public static extern bool EmptyWorkingSet(IntPtr process);
     }
@@ -794,6 +798,20 @@ namespace BatteryTray
         float s = 1f;
         Font titleFont, nameFont, smallFont, pctFont, glyphFont;
         public DateTime LastHidden = DateTime.MinValue;
+        bool glass = false; // true when Windows 11 frosted glass (acrylic) is active
+
+        static bool IsWindows11()
+        {
+            try
+            {
+                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion", false))
+                {
+                    int build;
+                    return k != null && int.TryParse(Convert.ToString(k.GetValue("CurrentBuildNumber")), out build) && build >= 22621;
+                }
+            }
+            catch { return false; }
+        }
 
         public Popup()
         {
@@ -822,7 +840,7 @@ namespace BatteryTray
             get
             {
                 CreateParams cp = base.CreateParams;
-                cp.ClassStyle |= 0x20000;  // drop shadow
+                if (!IsWindows11()) cp.ClassStyle |= 0x20000;  // square drop shadow only on older Windows
                 cp.ExStyle |= 0x80;        // tool window: never in Alt+Tab
                 return cp;
             }
@@ -831,7 +849,39 @@ namespace BatteryTray
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            try { int round = 2; Native.DwmSetWindowAttribute(Handle, 33, ref round, 4); } catch { }
+            try
+            {
+                int on = 1;
+                Native.DwmSetWindowAttribute(Handle, 20, ref on, 4);      // dark mode frame
+                int round = 2;
+                Native.DwmSetWindowAttribute(Handle, 33, ref round, 4);   // rounded corners
+                if (IsWindows11())
+                {
+                    int acrylic = 3;                                       // DWMSBT_TRANSIENTWINDOW = acrylic, like Quick Settings
+                    if (Native.DwmSetWindowAttribute(Handle, 38, ref acrylic, 4) == 0)
+                    {
+                        var m = new Native.MARGINS { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+                        glass = Native.DwmExtendFrameIntoClientArea(Handle, ref m) == 0;
+                    }
+                }
+            }
+            catch { glass = false; }
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            if (glass)
+            {
+                // fully clear so the blurred desktop shows through, then a light dark tint for contrast
+                g.Clear(Color.Transparent);
+                using (var b = new SolidBrush(Color.FromArgb(70, 20, 20, 20))) g.FillRectangle(b, ClientRectangle);
+                using (var pen = new Pen(Color.FromArgb(38, 255, 255, 255))) g.DrawRectangle(pen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
+            }
+            else
+            {
+                g.Clear(Color.FromArgb(32, 32, 32));
+            }
         }
 
         protected override void OnDeactivate(EventArgs e)
@@ -928,10 +978,11 @@ namespace BatteryTray
         {
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-            Color fg = Color.FromArgb(240, 240, 240);
-            Color dim = Color.FromArgb(160, 160, 160);
-            Color track = Color.FromArgb(60, 60, 60);
+            // ClearType needs an opaque background; on glass use grayscale smoothing so text keeps clean edges
+            g.TextRenderingHint = glass ? TextRenderingHint.AntiAliasGridFit : TextRenderingHint.ClearTypeGridFit;
+            Color fg = Color.FromArgb(245, 255, 255, 255);
+            Color dim = Color.FromArgb(glass ? 175 : 160, glass ? 255 : 160, glass ? 255 : 160, glass ? 255 : 160);
+            Color track = glass ? Color.FromArgb(45, 255, 255, 255) : Color.FromArgb(60, 60, 60);
 
             using (var b = new SolidBrush(fg)) g.DrawString("Battery", titleFont, b, Px(16), Px(14));
             string upd = updated == DateTime.MinValue ? "checking..." : "updated " + updated.ToString("h:mm tt");
@@ -957,7 +1008,7 @@ namespace BatteryTray
                 {
                     // small bolt badge at the bottom right of the device icon
                     float cx = Px(36), cy = y + Px(32), rad = Px(7);
-                    using (var b = new SolidBrush(BackColor)) g.FillEllipse(b, cx - rad, cy - rad, rad * 2, rad * 2);
+                    using (var b = new SolidBrush(glass ? Color.FromArgb(215, 28, 28, 28) : Color.FromArgb(32, 32, 32))) g.FillEllipse(b, cx - rad, cy - rad, rad * 2, rad * 2);
                     using (var path = Util.Bolt(new RectangleF(cx - Px(4), cy - Px(5.5f), Px(8), Px(11))))
                     using (var b = new SolidBrush(Util.LevelColor(100))) g.FillPath(b, path);
                 }
