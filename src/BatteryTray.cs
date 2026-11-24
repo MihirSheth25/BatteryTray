@@ -117,6 +117,12 @@ namespace BatteryTray
         [DllImport("user32.dll")]
         public static extern bool IsWindowVisible(IntPtr h);
         [StructLayout(LayoutKind.Sequential)]
+        public struct ACCENT_POLICY { public int AccentState; public int AccentFlags; public int GradientColor; public int AnimationId; }
+        [StructLayout(LayoutKind.Sequential)]
+        public struct WINCOMPATTRDATA { public int Attribute; public IntPtr Data; public int SizeOfData; }
+        [DllImport("user32.dll")]
+        public static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WINCOMPATTRDATA data);
+        [StructLayout(LayoutKind.Sequential)]
         public struct MARGINS { public int Left, Right, Top, Bottom; }
         [DllImport("dwmapi.dll")]
         public static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref MARGINS m);
@@ -857,15 +863,48 @@ namespace BatteryTray
                 Native.DwmSetWindowAttribute(Handle, 33, ref round, 4);   // rounded corners
                 if (IsWindows11())
                 {
-                    int acrylic = 3;                                       // DWMSBT_TRANSIENTWINDOW = acrylic, like Quick Settings
-                    if (Native.DwmSetWindowAttribute(Handle, 38, ref acrylic, 4) == 0)
+                    var m = new Native.MARGINS { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+                    // 1) plain blur behind the window: no gray acrylic layer, so it stays see-through like glass
+                    if (EnableBlur())
                     {
-                        var m = new Native.MARGINS { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+                        int none = 1;
+                        Native.DwmSetWindowAttribute(Handle, 38, ref none, 4);
                         glass = Native.DwmExtendFrameIntoClientArea(Handle, ref m) == 0;
+                    }
+                    // 2) fallback: Windows acrylic
+                    if (!glass)
+                    {
+                        int acrylic = 3;
+                        if (Native.DwmSetWindowAttribute(Handle, 38, ref acrylic, 4) == 0)
+                            glass = Native.DwmExtendFrameIntoClientArea(Handle, ref m) == 0;
                     }
                 }
             }
             catch { glass = false; }
+        }
+
+        // ---- glass look, tweak these to taste ----
+        const int GlassDarkTint = 34;     // 0-255: dark wash under the content (higher = darker, easier to read)
+        const int GlassSheenTop = 30;     // 0-255: white sheen at the top, fading down
+        const int GlassEdgeBright = 150;  // 0-255: brightness of the lit edge at the top left
+
+        bool EnableBlur()
+        {
+            var accent = new Native.ACCENT_POLICY();
+            accent.AccentState = 3; // ACCENT_ENABLE_BLURBEHIND
+            int size = Marshal.SizeOf(typeof(Native.ACCENT_POLICY));
+            IntPtr ptr = Marshal.AllocHGlobal(size);
+            try
+            {
+                Marshal.StructureToPtr(accent, ptr, false);
+                var data = new Native.WINCOMPATTRDATA();
+                data.Attribute = 19; // WCA_ACCENT_POLICY
+                data.Data = ptr;
+                data.SizeOfData = size;
+                return Native.SetWindowCompositionAttribute(Handle, ref data) != 0;
+            }
+            catch { return false; }
+            finally { Marshal.FreeHGlobal(ptr); }
         }
 
         protected override void OnPaintBackground(PaintEventArgs e)
@@ -873,10 +912,21 @@ namespace BatteryTray
             Graphics g = e.Graphics;
             if (glass)
             {
-                // fully clear so the blurred desktop shows through, then a light dark tint for contrast
-                g.Clear(Color.Transparent);
-                using (var b = new SolidBrush(Color.FromArgb(70, 20, 20, 20))) g.FillRectangle(b, ClientRectangle);
-                using (var pen = new Pen(Color.FromArgb(38, 255, 255, 255))) g.DrawRectangle(pen, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
+                g.Clear(Color.Transparent); // let the blurred desktop show through
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                Rectangle rc = ClientRectangle;
+                using (var b = new SolidBrush(Color.FromArgb(GlassDarkTint, 0, 0, 0))) g.FillRectangle(b, rc);
+                // soft light falling from the top
+                using (var sheen = new LinearGradientBrush(new Rectangle(0, 0, rc.Width, rc.Height + 1),
+                           Color.FromArgb(GlassSheenTop, 255, 255, 255), Color.FromArgb(3, 255, 255, 255), LinearGradientMode.Vertical))
+                    g.FillRectangle(sheen, rc);
+                // specular edge: bright at the top left, fading toward the bottom right
+                var edgeRect = new RectangleF(0.5f, 0.5f, rc.Width - 1.5f, rc.Height - 1.5f);
+                using (var edgeBrush = new LinearGradientBrush(new Rectangle(0, 0, rc.Width + 1, rc.Height + 1),
+                           Color.FromArgb(GlassEdgeBright, 255, 255, 255), Color.FromArgb(28, 255, 255, 255), LinearGradientMode.ForwardDiagonal))
+                using (var pen = new Pen(edgeBrush, Math.Max(1f, s)))
+                using (var path = Rounded(edgeRect, Px(8)))
+                    g.DrawPath(pen, path);
             }
             else
             {
@@ -974,6 +1024,16 @@ namespace BatteryTray
             return p;
         }
 
+        void DrawText(Graphics g, string t, Font f, Color c, RectangleF r, StringFormat sf)
+        {
+            if (glass)
+                using (var sb = new SolidBrush(Color.FromArgb(c.A / 2, 0, 0, 0)))
+                    g.DrawString(t, f, sb, new RectangleF(r.X, r.Y + Math.Max(1f, s), r.Width, r.Height), sf);
+            using (var b = new SolidBrush(c)) g.DrawString(t, f, b, r, sf);
+        }
+
+        static RectangleF At(float x, float y) { return new RectangleF(x, y, 4000, 400); }
+
         protected override void OnPaint(PaintEventArgs e)
         {
             Graphics g = e.Graphics;
@@ -981,28 +1041,27 @@ namespace BatteryTray
             // ClearType needs an opaque background; on glass use grayscale smoothing so text keeps clean edges
             g.TextRenderingHint = glass ? TextRenderingHint.AntiAliasGridFit : TextRenderingHint.ClearTypeGridFit;
             Color fg = Color.FromArgb(245, 255, 255, 255);
-            Color dim = Color.FromArgb(glass ? 175 : 160, glass ? 255 : 160, glass ? 255 : 160, glass ? 255 : 160);
-            Color track = glass ? Color.FromArgb(45, 255, 255, 255) : Color.FromArgb(60, 60, 60);
+            Color dim = Color.FromArgb(glass ? 200 : 160, glass ? 255 : 160, glass ? 255 : 160, glass ? 255 : 160);
+            Color track = glass ? Color.FromArgb(50, 255, 255, 255) : Color.FromArgb(60, 60, 60);
 
-            using (var b = new SolidBrush(fg)) g.DrawString("Battery", titleFont, b, Px(16), Px(14));
+            DrawText(g, "Battery", titleFont, fg, At(Px(16), Px(14)), null);
 
             float y = Px(52);
             if (items.Count == 0)
             {
-                using (var b = new SolidBrush(dim))
-                    g.DrawString(updated == DateTime.MinValue ? "Looking for devices..." : "No devices reporting a battery right now.", nameFont, b, Px(16), y + Px(14));
+                DrawText(g, updated == DateTime.MinValue ? "Looking for devices..." : "No devices reporting a battery right now.", nameFont, dim, At(Px(16), y + Px(14)), null);
                 return;
             }
 
             foreach (Reading r in items)
             {
                 Color c = Util.LevelColor(r.Stale ? -1 : r.Percent);
-                using (var b = new SolidBrush(dim)) g.DrawString(Glyph(r.Kind), glyphFont, b, Px(14), y + Px(9));
+                DrawText(g, Glyph(r.Kind), glyphFont, dim, At(Px(14), y + Px(9)), null);
                 if (r.Charging)
                 {
                     // small bolt badge at the bottom right of the device icon
                     float cx = Px(36), cy = y + Px(32), rad = Px(7);
-                    using (var b = new SolidBrush(glass ? Color.FromArgb(215, 28, 28, 28) : Color.FromArgb(32, 32, 32))) g.FillEllipse(b, cx - rad, cy - rad, rad * 2, rad * 2);
+                    using (var b = new SolidBrush(glass ? Color.FromArgb(170, 20, 20, 20) : Color.FromArgb(32, 32, 32))) g.FillEllipse(b, cx - rad, cy - rad, rad * 2, rad * 2);
                     using (var path = Util.Bolt(new RectangleF(cx - Px(4), cy - Px(5.5f), Px(8), Px(11))))
                     using (var b = new SolidBrush(Util.LevelColor(100))) g.FillPath(b, path);
                 }
@@ -1011,13 +1070,14 @@ namespace BatteryTray
 
                 string pct = r.Percent < 0 ? "--" : r.Percent + "%";
                 SizeF psz = g.MeasureString(pct, pctFont);
-                using (var b = new SolidBrush(r.Stale ? dim : fg)) g.DrawString(pct, pctFont, b, right - psz.Width, y + Px(6));
+                DrawText(g, pct, pctFont, r.Stale ? dim : fg, At(right - psz.Width, y + Px(6)), null);
 
                 string sub = null;
                 if (r.Stale) sub = "asleep, last seen " + r.Seen.ToString("h:mm tt");
                 string name = r.Name;
-                using (var b = new SolidBrush(fg)) g.DrawString(name, nameFont, b, new RectangleF(textX, y + Px(6), right - psz.Width - textX - Px(6), Px(20)), new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap });
-                if (sub != null) using (var b = new SolidBrush(dim)) g.DrawString(sub, smallFont, b, textX + g.MeasureString(name, nameFont).Width + Px(2), y + Px(8));
+                using (var sf = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+                    DrawText(g, name, nameFont, fg, new RectangleF(textX, y + Px(6), right - psz.Width - textX - Px(6), Px(22)), sf);
+                if (sub != null) DrawText(g, sub, smallFont, dim, At(textX + g.MeasureString(name, nameFont).Width + Px(2), y + Px(8)), null);
 
                 RectangleF bar = new RectangleF(textX + Px(2), y + Px(31), right - textX - Px(2), Px(6));
                 using (var p = Rounded(bar, Px(3))) using (var b = new SolidBrush(track)) g.FillPath(b, p);
