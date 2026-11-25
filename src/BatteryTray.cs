@@ -146,6 +146,10 @@ namespace BatteryTray
         public struct MARGINS { public int Left, Right, Top, Bottom; }
         [DllImport("dwmapi.dll")]
         public static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref MARGINS m);
+        [StructLayout(LayoutKind.Sequential)]
+        public struct PROCESS_POWER_THROTTLING_STATE { public uint Version, ControlMask, StateMask; }
+        [DllImport("kernel32.dll")]
+        public static extern bool SetProcessInformation(IntPtr process, int infoClass, ref PROCESS_POWER_THROTTLING_STATE info, int size);
         [DllImport("psapi.dll")]
         public static extern bool EmptyWorkingSet(IntPtr process);
     }
@@ -823,14 +827,10 @@ namespace BatteryTray
         DateTime updated = DateTime.MinValue;
         float s = 1f;
         Font titleFont, nameFont, smallFont, pctFont, glyphFont;
-        public DateTime LastHidden = DateTime.MinValue;
-        bool blur = false;        // true when Windows is blurring what is behind the panel
         bool closeHover = false;
+        public event EventHandler Hidden;
 
-        // ---- glass look, tweak these to taste (0-255) ----
-        const int GlassDarkTint = 40;     // dark wash under the content: higher = darker, easier to read
-        const int GlassSheenTop = 30;     // white sheen at the top, fading down
-        const int GlassEdgeBright = 160;  // brightness of the lit edge at the top left
+        static readonly Color Bg = Color.FromArgb(32, 32, 32);
 
         public Popup()
         {
@@ -838,18 +838,35 @@ namespace BatteryTray
             ShowInTaskbar = false;
             TopMost = true;
             StartPosition = FormStartPosition.Manual;
+            BackColor = Bg;
+            DoubleBuffered = true;
             using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) s = g.DpiX / 96f;
             titleFont = new Font("Segoe UI Semibold", 10.5f);
             nameFont = new Font("Segoe UI", 9.75f);
             smallFont = new Font("Segoe UI", 8.25f);
             pctFont = new Font("Segoe UI Semibold", 9.75f);
-            FontFamily fam = null;
-            foreach (FontFamily f in FontFamily.Families)
+            glyphFont = MakeGlyphFont();
+        }
+
+        // Ask for the icon font by name instead of loading the list of every installed font.
+        static Font MakeGlyphFont()
+        {
+            foreach (string n in new[] { "Segoe Fluent Icons", "Segoe MDL2 Assets" })
             {
-                if (f.Name == "Segoe Fluent Icons") { fam = f; break; }
-                if (f.Name == "Segoe MDL2 Assets") fam = f;
+                var f = new Font(n, 13f);
+                if (f.Name == n) return f;
+                f.Dispose();
             }
-            glyphFont = new Font(fam ?? FontFamily.GenericSansSerif, 13f);
+            return new Font(FontFamily.GenericSansSerif, 13f);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                titleFont.Dispose(); nameFont.Dispose(); smallFont.Dispose(); pctFont.Dispose(); glyphFont.Dispose();
+            }
+            base.Dispose(disposing);
         }
 
         protected override CreateParams CreateParams
@@ -857,8 +874,8 @@ namespace BatteryTray
             get
             {
                 CreateParams cp = base.CreateParams;
-                cp.ExStyle |= 0x80;      // tool window: never in Alt+Tab
-                cp.ExStyle |= 0x80000;   // layered: we hand Windows a picture with real transparency
+                cp.ClassStyle |= 0x20000;  // drop shadow
+                cp.ExStyle |= 0x80;        // tool window: never in Alt+Tab
                 return cp;
             }
         }
@@ -866,31 +883,8 @@ namespace BatteryTray
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            blur = EnableBlur();
+            try { int round = 2; Native.DwmSetWindowAttribute(Handle, 33, ref round, 4); } catch { }
         }
-
-        bool EnableBlur()
-        {
-            var accent = new Native.ACCENT_POLICY();
-            accent.AccentState = 3; // ACCENT_ENABLE_BLURBEHIND: plain blur, no gray layer
-            int size = Marshal.SizeOf(typeof(Native.ACCENT_POLICY));
-            IntPtr ptr = Marshal.AllocHGlobal(size);
-            try
-            {
-                Marshal.StructureToPtr(accent, ptr, false);
-                var data = new Native.WINCOMPATTRDATA();
-                data.Attribute = 19; // WCA_ACCENT_POLICY
-                data.Data = ptr;
-                data.SizeOfData = size;
-                return Native.SetWindowCompositionAttribute(Handle, ref data) != 0;
-            }
-            catch { return false; }
-            finally { Marshal.FreeHGlobal(ptr); }
-        }
-
-        // WinForms never paints this window; Render() pushes our own picture instead.
-        protected override void OnPaintBackground(PaintEventArgs e) { }
-        protected override void OnPaint(PaintEventArgs e) { }
 
         protected override void OnDeactivate(EventArgs e)
         {
@@ -898,11 +892,12 @@ namespace BatteryTray
             HideNow();
         }
 
-        void HideNow()
+        public void HideNow()
         {
+            if (!Visible) return;
             Hide();
-            LastHidden = DateTime.Now;
             closeHover = false;
+            if (Hidden != null) Hidden(this, EventArgs.Empty);
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
@@ -915,21 +910,21 @@ namespace BatteryTray
 
         Rectangle CloseRect
         {
-            get { int d = Px(26); return new Rectangle(Width - Px(12) - d, Px(11), d, d); }
+            get { int d = Px(26); return new Rectangle(ClientSize.Width - Px(10) - d, Px(10), d, d); }
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
             bool h = CloseRect.Contains(e.Location);
-            if (h != closeHover) { closeHover = h; Render(); }
+            if (h != closeHover) { closeHover = h; Invalidate(CloseRect); }
             Cursor = h ? Cursors.Hand : Cursors.Default;
         }
 
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
-            if (closeHover) { closeHover = false; Render(); }
+            if (closeHover) { closeHover = false; Invalidate(CloseRect); }
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
@@ -943,8 +938,8 @@ namespace BatteryTray
             items = list;
             updated = when;
             int rows = Math.Max(1, items.Count);
-            Size = new Size(Px(300), Px(52) + rows * Px(50) + Px(14));
-            if (Visible) Render();
+            ClientSize = new Size(Px(300), Px(52) + rows * Px(50) + Px(14));
+            Invalidate();
         }
 
         // anchor = the tray icon, or the whole "show hidden icons" flyout when the icon lives there
@@ -982,7 +977,6 @@ namespace BatteryTray
             x = Math.Max(wa.Left + gap, Math.Min(x, wa.Right - Width - gap));
             y = Math.Max(wa.Top + gap, Math.Min(y, wa.Bottom - Height - gap));
             Location = new Point(x, y);
-            Render();
             Show();
             Activate();
         }
@@ -1014,105 +1008,21 @@ namespace BatteryTray
             return p;
         }
 
-        void DrawText(Graphics g, string t, Font f, Color c, RectangleF r, StringFormat sf)
+        protected override void OnPaint(PaintEventArgs e)
         {
-            // faint shadow keeps text readable over bright wallpapers
-            using (var sb = new SolidBrush(Color.FromArgb(c.A / 2, 0, 0, 0)))
-                g.DrawString(t, f, sb, new RectangleF(r.X, r.Y + Math.Max(1f, s), r.Width, r.Height), sf);
-            using (var b = new SolidBrush(c)) g.DrawString(t, f, b, r, sf);
-        }
-
-        static RectangleF At(float x, float y) { return new RectangleF(x, y, 4000, 400); }
-
-        // ---------------------------------------------------------- drawing
-        void Render()
-        {
-            if (Width <= 0 || Height <= 0) return;
-            IntPtr hwnd = Handle; // makes sure the window exists
-            using (var bmp = new Bitmap(Width, Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
-            {
-                using (Graphics g = Graphics.FromImage(bmp))
-                {
-                    g.Clear(Color.Transparent);
-                    Draw(g, Width, Height);
-                }
-                Push(hwnd, bmp);
-            }
-            if (blur)
-            {
-                // clip the blur to the rounded shape
-                using (var path = Rounded(new RectangleF(0, 0, Width, Height), Px(10)))
-                {
-                    Region old = Region;
-                    Region = new Region(path);
-                    if (old != null) old.Dispose();
-                }
-            }
-        }
-
-        void Push(IntPtr hwnd, Bitmap bmp)
-        {
-            IntPtr screenDc = Native.GetDC(IntPtr.Zero);
-            IntPtr memDc = Native.CreateCompatibleDC(screenDc);
-            IntPtr hBmp = IntPtr.Zero, oldBmp = IntPtr.Zero;
-            try
-            {
-                hBmp = bmp.GetHbitmap(Color.FromArgb(0));
-                oldBmp = Native.SelectObject(memDc, hBmp);
-                var size = new Native.SIZE { cx = bmp.Width, cy = bmp.Height };
-                var src = new Native.POINT { x = 0, y = 0 };
-                var dst = new Native.POINT { x = Left, y = Top };
-                var blend = new Native.BLENDFUNCTION { BlendOp = 0, BlendFlags = 0, SourceConstantAlpha = 255, AlphaFormat = 1 };
-                Native.UpdateLayeredWindow(hwnd, screenDc, ref dst, ref size, memDc, ref src, 0, ref blend, 2);
-            }
-            finally
-            {
-                Native.ReleaseDC(IntPtr.Zero, screenDc);
-                if (hBmp != IntPtr.Zero) { Native.SelectObject(memDc, oldBmp); Native.DeleteObject(hBmp); }
-                Native.DeleteDC(memDc);
-            }
-        }
-
-        void Draw(Graphics g, int w, int h)
-        {
+            Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            Color fg = Color.FromArgb(240, 240, 240);
+            Color dim = Color.FromArgb(160, 160, 160);
+            Color track = Color.FromArgb(60, 60, 60);
 
-            // ---- glass body
-            float radius = Px(10);
-            using (var shape = Rounded(new RectangleF(0, 0, w, h), radius))
-            {
-                if (blur)
-                {
-                    using (var b = new SolidBrush(Color.FromArgb(GlassDarkTint, 0, 0, 0))) g.FillPath(b, shape);
-                    using (var sheen = new LinearGradientBrush(new Rectangle(0, 0, w, h + 1),
-                               Color.FromArgb(GlassSheenTop, 255, 255, 255), Color.FromArgb(4, 255, 255, 255), LinearGradientMode.Vertical))
-                        g.FillPath(sheen, shape);
-                }
-                else
-                {
-                    using (var b = new SolidBrush(Color.FromArgb(242, 32, 32, 32))) g.FillPath(b, shape);
-                }
-            }
-            // specular edge: bright at the top left, fading toward the bottom right
-            using (var edgeBrush = new LinearGradientBrush(new Rectangle(0, 0, w + 1, h + 1),
-                       Color.FromArgb(blur ? GlassEdgeBright : 70, 255, 255, 255), Color.FromArgb(blur ? 30 : 20, 255, 255, 255), LinearGradientMode.ForwardDiagonal))
-            using (var pen = new Pen(edgeBrush, Math.Max(1f, s)))
-            using (var edge = Rounded(new RectangleF(0.5f * s, 0.5f * s, w - 1.5f * s, h - 1.5f * s), radius - 0.5f))
-                g.DrawPath(pen, edge);
+            using (var b = new SolidBrush(fg)) g.DrawString("Battery", titleFont, b, Px(16), Px(14));
 
-            Color fg = Color.FromArgb(250, 255, 255, 255);
-            Color dim = Color.FromArgb(200, 255, 255, 255);
-            Color track = Color.FromArgb(blur ? 50 : 40, 255, 255, 255);
-
-            DrawText(g, "Battery", titleFont, fg, At(Px(16), Px(14)), null);
-
-            // ---- close button
+            // close X: grey, bright white on hover
             Rectangle cr = CloseRect;
             float ccx = cr.X + cr.Width / 2f, ccy = cr.Y + cr.Height / 2f, arm = Px(4.5f);
-            if (closeHover)
-                using (var b = new SolidBrush(Color.FromArgb(240, 255, 255, 255))) g.FillEllipse(b, cr);
-            using (var pen = new Pen(closeHover ? Color.FromArgb(255, 30, 30, 30) : dim, Math.Max(1.4f, 1.6f * s)))
+            using (var pen = new Pen(closeHover ? Color.White : dim, Math.Max(1.4f, 1.6f * s)))
             {
                 pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round;
                 g.DrawLine(pen, ccx - arm, ccy - arm, ccx + arm, ccy + arm);
@@ -1122,42 +1032,48 @@ namespace BatteryTray
             float y = Px(52);
             if (items.Count == 0)
             {
-                DrawText(g, updated == DateTime.MinValue ? "Looking for devices..." : "No devices reporting a battery right now.", nameFont, dim, At(Px(16), y + Px(14)), null);
+                using (var b = new SolidBrush(dim))
+                    g.DrawString(updated == DateTime.MinValue ? "Looking for devices..." : "No devices reporting a battery right now.", nameFont, b, Px(16), y + Px(14));
                 return;
             }
 
-            foreach (Reading r in items)
+            using (var fgB = new SolidBrush(fg))
+            using (var dimB = new SolidBrush(dim))
+            using (var trackB = new SolidBrush(track))
+            using (var sf = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
             {
-                Color c = Util.LevelColor(r.Stale ? -1 : r.Percent);
-                DrawText(g, Glyph(r.Kind), glyphFont, dim, At(Px(14), y + Px(9)), null);
-                if (r.Charging)
+                foreach (Reading r in items)
                 {
-                    // small bolt badge at the bottom right of the device icon
-                    float cx = Px(36), cy = y + Px(32), rad = Px(7);
-                    using (var b = new SolidBrush(Color.FromArgb(200, 22, 22, 22))) g.FillEllipse(b, cx - rad, cy - rad, rad * 2, rad * 2);
-                    using (var path = Util.Bolt(new RectangleF(cx - Px(4), cy - Px(5.5f), Px(8), Px(11))))
-                    using (var b = new SolidBrush(Util.LevelColor(100))) g.FillPath(b, path);
+                    g.DrawString(Glyph(r.Kind), glyphFont, dimB, Px(14), y + Px(9));
+                    if (r.Charging)
+                    {
+                        // small bolt badge at the bottom right of the device icon
+                        float cx = Px(36), cy = y + Px(32), rad = Px(7);
+                        using (var b = new SolidBrush(Bg)) g.FillEllipse(b, cx - rad, cy - rad, rad * 2, rad * 2);
+                        using (var path = Util.Bolt(new RectangleF(cx - Px(4), cy - Px(5.5f), Px(8), Px(11))))
+                        using (var b = new SolidBrush(Util.LevelColor(100))) g.FillPath(b, path);
+                    }
+                    float textX = Px(50);
+                    float right = ClientSize.Width - Px(16);
+
+                    string pct = r.Percent < 0 ? "--" : r.Percent + "%";
+                    SizeF psz = g.MeasureString(pct, pctFont);
+                    g.DrawString(pct, pctFont, r.Stale ? dimB : fgB, right - psz.Width, y + Px(6));
+
+                    g.DrawString(r.Name, nameFont, fgB, new RectangleF(textX, y + Px(6), right - psz.Width - textX - Px(6), Px(20)), sf);
+                    if (r.Stale)
+                        g.DrawString("asleep, last seen " + r.Seen.ToString("h:mm tt"), smallFont, dimB, textX + g.MeasureString(r.Name, nameFont).Width + Px(2), y + Px(8));
+
+                    RectangleF bar = new RectangleF(textX + Px(2), y + Px(31), right - textX - Px(2), Px(6));
+                    using (var p = Rounded(bar, Px(3))) g.FillPath(trackB, p);
+                    if (r.Percent > 0)
+                    {
+                        RectangleF fill = new RectangleF(bar.X, bar.Y, Math.Max(bar.Height, bar.Width * r.Percent / 100f), bar.Height);
+                        using (var p = Rounded(fill, Px(3)))
+                        using (var b = new SolidBrush(Util.LevelColor(r.Stale ? -1 : r.Percent))) g.FillPath(b, p);
+                    }
+                    y += Px(50);
                 }
-                float textX = Px(50);
-                float right = w - Px(16);
-
-                string pct = r.Percent < 0 ? "--" : r.Percent + "%";
-                SizeF psz = g.MeasureString(pct, pctFont);
-                DrawText(g, pct, pctFont, r.Stale ? dim : fg, At(right - psz.Width, y + Px(6)), null);
-
-                string sub = r.Stale ? "asleep, last seen " + r.Seen.ToString("h:mm tt") : null;
-                using (var sf = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
-                    DrawText(g, r.Name, nameFont, fg, new RectangleF(textX, y + Px(6), right - psz.Width - textX - Px(6), Px(22)), sf);
-                if (sub != null) DrawText(g, sub, smallFont, dim, At(textX + g.MeasureString(r.Name, nameFont).Width + Px(2), y + Px(8)), null);
-
-                RectangleF bar = new RectangleF(textX + Px(2), y + Px(31), right - textX - Px(2), Px(6));
-                using (var p = Rounded(bar, Px(3))) using (var b = new SolidBrush(track)) g.FillPath(b, p);
-                if (r.Percent > 0)
-                {
-                    RectangleF fill = new RectangleF(bar.X, bar.Y, Math.Max(bar.Height, bar.Width * r.Percent / 100f), bar.Height);
-                    using (var p = Rounded(fill, Px(3))) using (var b = new SolidBrush(c)) g.FillPath(b, p);
-                }
-                y += Px(50);
             }
         }
     }
@@ -1178,13 +1094,14 @@ namespace BatteryTray
         HashSet<string> warned = new HashSet<string>();
         ToolStripMenuItem startupItem;
         IntPtr lastIcon = IntPtr.Zero;
+        string lastIconState = null;
+        DateTime lastHidden = DateTime.MinValue;
 
         public TrayApp()
         {
             Config.EnsureFile();
             ui = new Control();
             ui.CreateControl();
-            popup = new Popup();
 
             var menu = new ContextMenuStrip();
             menu.Items.Add("Refresh now", null, delegate { ForcePoll(); });
@@ -1192,7 +1109,7 @@ namespace BatteryTray
             startupItem.Checked = IsStartupEnabled();
             menu.Items.Add(startupItem);
             menu.Items.Add("Rename or hide devices...", null, delegate { try { Process.Start("notepad.exe", "\"" + Config.NamesFile + "\""); } catch { } });
-            menu.Items.Add("Save diagnostics", null, delegate { diagDone = false; ForcePoll(); });
+            menu.Items.Add("Save diagnostics", null, delegate { ThreadPool.QueueUserWorkItem(delegate { try { Diagnostics.Write(); } catch { } }); });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Exit", null, delegate { ExitThread(); });
 
@@ -1204,8 +1121,21 @@ namespace BatteryTray
             tray.MouseUp += delegate (object sender, MouseEventArgs e)
             {
                 if (e.Button != MouseButtons.Left) return;
-                if (popup.Visible) { popup.Hide(); return; }
-                if ((DateTime.Now - popup.LastHidden).TotalMilliseconds < 300) return; // click that just closed it
+                if (popup != null && popup.Visible) { popup.HideNow(); return; }
+                if ((DateTime.Now - lastHidden).TotalMilliseconds < 300) return; // click that just closed it
+                if (popup == null)
+                {
+                    popup = new Popup();
+                    popup.Hidden += delegate
+                    {
+                        lastHidden = DateTime.Now;
+                        // free the panel completely while it is closed
+                        ui.BeginInvoke((MethodInvoker)delegate
+                        {
+                            if (popup != null && !popup.Visible) { popup.Dispose(); popup = null; TrimMemory(); }
+                        });
+                    };
+                }
                 popup.SetItems(Sorted(), lastUpdate);
                 popup.ShowNear(TrayAnchor());
             };
@@ -1214,7 +1144,6 @@ namespace BatteryTray
         }
 
         DateTime lastUpdate = DateTime.MinValue;
-        bool diagDone = false;
 
         void ForcePoll()
         {
@@ -1227,9 +1156,11 @@ namespace BatteryTray
             if (Interlocked.Exchange(ref busy, 1) == 1) return;
             try
             {
-                if (!diagDone) { diagDone = true; try { Diagnostics.Write(); } catch { } }
                 var fresh = new List<Reading>();
-                try { fresh.AddRange(BluetoothReader.Read()); } catch (Exception ex) { Util.Log("Bluetooth: " + ex.Message); }
+                // scanning every Windows device is the most expensive check, so only every 5 minutes
+                bool btPolled = tick % 5 == 0;
+                if (btPolled)
+                    try { fresh.AddRange(BluetoothReader.Read()); } catch (Exception ex) { Util.Log("Bluetooth: " + ex.Message); }
 
                 try
                 {
@@ -1244,12 +1175,12 @@ namespace BatteryTray
                 }
                 catch (Exception ex) { Util.Log("HID: " + ex.Message); }
                 tick++;
-                ui.BeginInvoke((MethodInvoker)delegate { Apply(fresh); });
+                ui.BeginInvoke((MethodInvoker)delegate { Apply(fresh, btPolled); });
             }
             finally { Interlocked.Exchange(ref busy, 0); }
         }
 
-        void Apply(List<Reading> fresh)
+        void Apply(List<Reading> fresh, bool btPolled)
         {
             DateTime now = DateTime.Now;
             var seenBt = new HashSet<string>();
@@ -1268,7 +1199,7 @@ namespace BatteryTray
             foreach (var kv in cache)
             {
                 bool expired = now - kv.Value.Seen > kv.Value.Ttl;
-                bool btGone = kv.Key.StartsWith("bt:") && !seenBt.Contains(kv.Key);
+                bool btGone = btPolled && kv.Key.StartsWith("bt:") && !seenBt.Contains(kv.Key);
                 if (expired || btGone) remove.Add(kv.Key);
             }
             foreach (string k in remove) cache.Remove(k);
@@ -1298,8 +1229,21 @@ namespace BatteryTray
             }
             tray.Text = tip.Length > 0 ? tip.ToString() : "No battery devices found";
             SetIcon(lowest, lowestCharging);
-            if (popup.Visible) popup.SetItems(list, lastUpdate);
-            try { Native.EmptyWorkingSet(Process.GetCurrentProcess().Handle); } catch { }
+            if (popup != null && popup.Visible) popup.SetItems(list, lastUpdate);
+            TrimMemory();
+        }
+
+        // Collect leftovers and hand unused memory back to Windows.
+        static void TrimMemory()
+        {
+            try
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+                using (Process p = Process.GetCurrentProcess()) Native.EmptyWorkingSet(p.Handle);
+            }
+            catch { }
         }
 
         static string ShortName(string n)
@@ -1404,6 +1348,9 @@ namespace BatteryTray
         // Drawn 4x larger and scaled down so the rounded edges stay smooth.
         void SetIcon(int lowest, bool charging)
         {
+            string state = lowest + "|" + charging + "|" + LightTaskbar() + "|" + SystemInformation.SmallIconSize.Width;
+            if (state == lastIconState) return;
+            lastIconState = state;
             int size = SystemInformation.SmallIconSize.Width;
             const int k = 4;
             int S = size * k;
@@ -1490,7 +1437,7 @@ namespace BatteryTray
             timer.Dispose();
             tray.Visible = false;
             tray.Dispose();
-            popup.Dispose();
+            if (popup != null) popup.Dispose();
             base.ExitThreadCore();
         }
     }
@@ -1505,6 +1452,17 @@ namespace BatteryTray
             {
                 if (!created) return;
                 try { Native.SetProcessDPIAware(); } catch { }
+                try
+                {
+                    // Windows 11 efficiency mode (the leaf in Task Manager) and low priority: never competes with games
+                    var pt = new Native.PROCESS_POWER_THROTTLING_STATE { Version = 1, ControlMask = 1, StateMask = 1 };
+                    using (Process p = Process.GetCurrentProcess())
+                    {
+                        Native.SetProcessInformation(p.Handle, 4, ref pt, Marshal.SizeOf(typeof(Native.PROCESS_POWER_THROTTLING_STATE)));
+                        p.PriorityClass = ProcessPriorityClass.BelowNormal;
+                    }
+                }
+                catch { }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.Run(new TrayApp());
