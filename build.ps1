@@ -1,12 +1,13 @@
-# Builds BatteryTray.exe with the C# compiler that ships with Windows (.NET Framework 4.x).
+# Builds BatteryTray.exe with MinGW-w64 (g++).
+# Install once with:  winget install BrechtSanders.WinLibs.POSIX.UCRT
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
-$csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-if (-not (Test-Path $csc)) { $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe' }
+if (-not (Get-Command g++ -ErrorAction SilentlyContinue)) {
+    throw 'g++ was not found. Install MinGW-w64 with: winget install BrechtSanders.WinLibs.POSIX.UCRT'
+}
 
-& $csc /nologo /target:winexe /optimize+ /out:BatteryTray.exe /r:System.Windows.Forms.dll /r:System.Drawing.dll src\BatteryTray.cs
+$libs = '-lsetupapi', '-lhid', '-lcfgmgr32', '-ldwmapi', '-lpsapi', '-lshell32', '-lgdi32', '-luser32', '-ladvapi32', '-lole32'
+& g++ -O2 -s -static -municode -mwindows -std=c++17 -Wall src\BatteryTray.cpp -o BatteryTray.exe @libs
 if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
-
-if (Test-Path src\BatteryTray.exe.config) { Copy-Item src\BatteryTray.exe.config . -Force }
-Write-Host 'Built BatteryTray.exe'
+Write-Host ('Built BatteryTray.exe ({0:N0} KB)' -f ((Get-Item BatteryTray.exe).Length / 1KB))

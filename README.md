@@ -14,9 +14,11 @@ without keeping Razer Synapse or the YUNZII Driver open.
 
 ## Build
 
-Uses the C# compiler that ships with Windows (.NET Framework 4.x), so nothing needs to be installed.
+Native C++ with MinGW-w64:
 
 ```powershell
+winget install BrechtSanders.WinLibs.POSIX.UCRT
 .\build.ps1
-.\BatteryTray.exe
 ```
+
+Or cross-compile from Linux with `make`.

@@ -1,0 +1,1374 @@
+// BatteryTray (native): one small tray icon that shows the battery level of your wireless gear.
+// Pure Win32 + C++, no .NET, no GDI+. Sources:
+//   1. Bluetooth devices that report a battery value to Windows (checked every 5 minutes)
+//   2. Razer wireless devices: Razer's HID battery command (no Synapse needed)
+//   3. YUNZII 2.4 GHz receivers: the same status query the YUNZII Driver uses
+//   4. DualSense controllers over USB or Bluetooth: read from the controller's own reports
+//
+// Build (MinGW-w64):
+//   x86_64-w64-mingw32-g++ -O2 -s -static -municode -mwindows -std=c++17 BatteryTray.cpp -o BatteryTray.exe
+//     -lsetupapi -lhid -lcfgmgr32 -ldwmapi -lpsapi -lshell32 -lgdi32 -luser32 -ladvapi32 -lole32
+
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0A00
+#undef WINVER
+#define WINVER 0x0A00
+
+#include <windows.h>
+#include <windowsx.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <setupapi.h>
+#include <cfgmgr32.h>
+#include <devpropdef.h>
+#include <dwmapi.h>
+#include <psapi.h>
+extern "C" {
+#include <hidsdi.h>
+#include <hidpi.h>
+}
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cwchar>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+// ================================================================== basics
+enum Kind { KMouse, KKeyboard, KController, KHeadset, KOther };
+
+struct Reading
+{
+    std::wstring key, name;
+    int pct = -1;
+    bool charging = false, stale = false;
+    Kind kind = KOther;
+    ULONGLONG seen = 0, ttl = 0;   // GetTickCount64 based
+    SYSTEMTIME seenLocal = {};
+};
+
+struct RGBA { BYTE r, g, b, a; };
+
+static RGBA LevelColor(int pct)
+{
+    if (pct < 0) return { 140, 140, 140, 255 };
+    if (pct < 20) return { 255, 69, 58, 255 };   // iOS red
+    if (pct < 50) return { 255, 204, 0, 255 };   // iOS yellow
+    return { 48, 209, 88, 255 };                 // iOS green
+}
+
+static std::wstring Lower(std::wstring s)
+{
+    for (auto& c : s) c = (wchar_t)towlower(c);
+    return s;
+}
+
+static Kind GuessKind(const std::wstring& name)
+{
+    std::wstring n = Lower(name);
+    auto any = [&](std::initializer_list<const wchar_t*> l) {
+        for (auto w : l) if (n.find(w) != std::wstring::npos) return true;
+        return false;
+    };
+    if (any({ L"controller", L"dualsense", L"dualshock", L"gamepad", L"xbox", L"joy-con", L"wolverine" })) return KController;
+    if (any({ L"headset", L"blackshark", L"kraken", L"barracuda", L"nari", L"hammerhead", L"headphone", L"buds", L"airpods" })) return KHeadset;
+    if (any({ L"keyboard", L"blackwidow", L"huntsman", L"deathstalker", L"ornata", L"pro type", L"rt75", L"yunzii" })) return KKeyboard;
+    if (any({ L"mouse", L"deathadder", L"viper", L"basilisk", L"naga", L"cobra", L"orochi", L"mamba", L"lancehead", L"pro click", L"atheris" })) return KMouse;
+    return KOther;
+}
+
+static std::wstring ConfigFolder()
+{
+    wchar_t path[MAX_PATH] = {};
+    SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, path);
+    std::wstring dir = std::wstring(path) + L"\\BatteryTray";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
+static std::string ToUtf8(const std::wstring& w)
+{
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s(n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+static std::wstring FromUtf8(const std::string& s)
+{
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
+    return w;
+}
+
+static void WriteFileUtf8(const std::wstring& path, const std::wstring& text, bool append)
+{
+    HANDLE h = CreateFileW(path.c_str(), append ? FILE_APPEND_DATA : GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                           append ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::string u = ToUtf8(text);
+    DWORD written = 0;
+    WriteFile(h, u.data(), (DWORD)u.size(), &written, nullptr);
+    CloseHandle(h);
+}
+
+static void Log(const std::wstring& msg)
+{
+    std::wstring path = ConfigFolder() + L"\\log.txt";
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) && fa.nFileSizeLow > 200000) DeleteFileW(path.c_str());
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t stamp[64];
+    swprintf(stamp, 64, L"%04d-%02d-%02d %02d:%02d:%02d  ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    WriteFileUtf8(path, stamp + msg + L"\r\n", true);
+}
+
+static std::wstring Hex(const BYTE* b, size_t len, size_t count)
+{
+    std::wstring s;
+    wchar_t t[4];
+    for (size_t i = 0; i < len && i < count; i++) { swprintf(t, 4, L"%02X", b[i]); if (!s.empty()) s += L' '; s += t; }
+    return s;
+}
+
+// ================================================================== names.txt (rename / hide)
+static std::map<std::wstring, std::wstring> g_names;   // lower-cased key
+static FILETIME g_namesStamp = {};
+
+static std::wstring NamesFile() { return ConfigFolder() + L"\\names.txt"; }
+
+static void EnsureNamesFile()
+{
+    std::wstring p = NamesFile();
+    if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return;
+    WriteFileUtf8(p,
+        L"# Rename or hide devices. One per line:  Name as shown=New name\r\n"
+        L"# Use a dash to hide a device:          Some Device=-\r\n"
+        L"# Two devices with the same name show as \"Name 1\" and \"Name 2\"; rename those exact names.\r\n", false);
+}
+
+static void ReloadNames()
+{
+    std::wstring p = NamesFile();
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fa)) return;
+    if (CompareFileTime(&fa.ftLastWriteTime, &g_namesStamp) == 0) return;
+    g_namesStamp = fa.ftLastWriteTime;
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::string data;
+    char buf[4096];
+    DWORD n;
+    while (ReadFile(h, buf, sizeof(buf), &n, nullptr) && n > 0) data.append(buf, n);
+    CloseHandle(h);
+    if (data.size() >= 3 && (BYTE)data[0] == 0xEF && (BYTE)data[1] == 0xBB && (BYTE)data[2] == 0xBF) data.erase(0, 3);
+    std::wstring w = FromUtf8(data);
+    g_names.clear();
+    size_t pos = 0;
+    auto trim = [](std::wstring s) {
+        size_t a = s.find_first_not_of(L" \t\r\n"), b = s.find_last_not_of(L" \t\r\n");
+        return a == std::wstring::npos ? std::wstring() : s.substr(a, b - a + 1);
+    };
+    while (pos <= w.size())
+    {
+        size_t e = w.find(L'\n', pos);
+        std::wstring line = trim(w.substr(pos, e == std::wstring::npos ? std::wstring::npos : e - pos));
+        pos = e == std::wstring::npos ? w.size() + 1 : e + 1;
+        if (line.empty() || line[0] == L'#') continue;
+        size_t eq = line.find(L'=');
+        if (eq == std::wstring::npos || eq == 0) continue;
+        g_names[Lower(trim(line.substr(0, eq)))] = trim(line.substr(eq + 1));
+    }
+}
+
+// returns false when the device should be hidden
+static bool DisplayName(const std::wstring& name, std::wstring& out)
+{
+    ReloadNames();
+    auto it = g_names.find(Lower(name));
+    if (it == g_names.end()) { out = name; return true; }
+    if (it->second == L"-") return false;
+    out = it->second;
+    return true;
+}
+
+// ================================================================== HID enumeration
+struct HidInfo
+{
+    std::wstring path, product;
+    USHORT vid = 0, pid = 0, page = 0, usage = 0;
+    int featLen = 0, inLen = 0;
+};
+
+static HANDLE OpenHid(const std::wstring& path, DWORD flags = 0)
+{
+    // Mouse and keyboard collections belong to Windows, so read/write access can fail.
+    // Feature reports still work on a handle opened with no access rights.
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, flags, nullptr);
+    if (h != INVALID_HANDLE_VALUE) return h;
+    return CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, flags, nullptr);
+}
+
+template <class F>
+static std::vector<HidInfo> HidEnumerate(F vendorFilter)
+{
+    std::vector<HidInfo> list;
+    GUID hidGuid;
+    HidD_GetHidGuid(&hidGuid);
+    HDEVINFO set = SetupDiGetClassDevsW(&hidGuid, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (set == INVALID_HANDLE_VALUE) return list;
+    for (DWORD i = 0;; i++)
+    {
+        SP_DEVICE_INTERFACE_DATA did = { sizeof(did) };
+        if (!SetupDiEnumDeviceInterfaces(set, nullptr, &hidGuid, i, &did)) break;
+        DWORD req = 0;
+        SetupDiGetDeviceInterfaceDetailW(set, &did, nullptr, 0, &req, nullptr);
+        if (!req) continue;
+        std::vector<BYTE> mem(req);
+        auto detail = (SP_DEVICE_INTERFACE_DETAIL_DATA_W*)mem.data();
+        detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        if (!SetupDiGetDeviceInterfaceDetailW(set, &did, detail, req, &req, nullptr)) continue;
+        std::wstring path = detail->DevicePath;
+
+        // cheap VID check from the path before opening anything
+        std::wstring lp = Lower(path);
+        size_t vi = lp.find(L"vid_");
+        if (vi != std::wstring::npos && lp.size() >= vi + 8)
+        {
+            USHORT v = (USHORT)wcstoul(lp.substr(vi + 4, 4).c_str(), nullptr, 16);
+            if (v && !vendorFilter(v)) continue;
+        }
+
+        HANDLE h = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        HIDD_ATTRIBUTES attr = { sizeof(attr) };
+        PHIDP_PREPARSED_DATA pd = nullptr;
+        if (HidD_GetAttributes(h, &attr) && vendorFilter(attr.VendorID) && HidD_GetPreparsedData(h, &pd))
+        {
+            HIDP_CAPS caps = {};
+            HidP_GetCaps(pd, &caps);
+            HidD_FreePreparsedData(pd);
+            wchar_t prod[128] = {};
+            HidD_GetProductString(h, prod, sizeof(prod) - sizeof(wchar_t));
+            HidInfo info;
+            info.path = path;
+            info.product = prod;
+            info.vid = attr.VendorID;
+            info.pid = attr.ProductID;
+            info.page = caps.UsagePage;
+            info.usage = caps.Usage;
+            info.featLen = caps.FeatureReportByteLength;
+            info.inLen = caps.InputReportByteLength;
+            list.push_back(info);
+        }
+        CloseHandle(h);
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    return list;
+}
+
+// ================================================================== source 1: Bluetooth (Windows battery value)
+static const DEVPROPKEY kBattery = { { 0x104EA319, 0x6EE2, 0x4701, { 0xBD, 0x47, 0x8D, 0xDB, 0xF4, 0x25, 0xBB, 0xE5 } }, 2 };
+static const DEVPROPKEY kFriendly = { { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14 };
+static const DEVPROPKEY kDesc = { { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 2 };
+static const DEVPROPKEY kContainer = { { 0x8c7ed206, 0x3f8a, 0x4827, { 0xb3, 0xab, 0xae, 0x9e, 0x1f, 0xae, 0xfc, 0x6c } }, 2 };
+
+static std::wstring DevString(HDEVINFO set, SP_DEVINFO_DATA& d, const DEVPROPKEY& key)
+{
+    wchar_t buf[256] = {};
+    DEVPROPTYPE type;
+    DWORD req = 0;
+    if (!SetupDiGetDevicePropertyW(set, &d, &key, &type, (BYTE*)buf, sizeof(buf) - sizeof(wchar_t), &req, 0)) return L"";
+    return buf;
+}
+
+static void BluetoothRead(std::vector<Reading>& out, std::wstring* diag)
+{
+    HDEVINFO set = SetupDiGetClassDevsW(nullptr, nullptr, nullptr, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+    if (set == INVALID_HANDLE_VALUE) return;
+    std::map<std::wstring, size_t> byContainer;
+    for (DWORD i = 0;; i++)
+    {
+        SP_DEVINFO_DATA d = { sizeof(d) };
+        if (!SetupDiEnumDeviceInfo(set, i, &d)) break;
+        BYTE b[4] = {};
+        DEVPROPTYPE type;
+        DWORD req;
+        if (!SetupDiGetDevicePropertyW(set, &d, &kBattery, &type, b, sizeof(b), &req, 0)) continue;
+        ULONG status = 0, problem = 0;
+        CONFIGRET cr = CM_Get_DevNode_Status(&status, &problem, d.DevInst, 0);
+        std::wstring name = DevString(set, d, kFriendly);
+        if (name.empty()) name = DevString(set, d, kDesc);
+        if (name.empty()) name = L"Bluetooth device";
+        if (diag)
+        {
+            wchar_t line[400];
+            swprintf(line, 400, L"\"%ls\" battery=%d cr=%d status=%lX problem=%lu\r\n", name.c_str(), b[0], (int)cr, status, problem);
+            *diag += line;
+            continue;
+        }
+        if (b[0] > 100 || cr != CR_SUCCESS || !(status & DN_STARTED)) continue;   // not connected right now
+        std::wstring container = name;
+        GUID g;
+        if (SetupDiGetDevicePropertyW(set, &d, &kContainer, &type, (BYTE*)&g, sizeof(g), &req, 0))
+        {
+            wchar_t gs[64]; StringFromGUID2(g, gs, 64); container = gs;
+        }
+        auto it = byContainer.find(container);
+        if (it != byContainer.end())
+        {
+            Reading& r = out[it->second];
+            if (name.size() > r.name.size() && name.rfind(L"Bluetooth", 0) != 0) r.name = name;
+            continue;
+        }
+        Reading r;
+        r.key = L"bt:" + container;
+        r.name = name;
+        r.pct = b[0];
+        r.kind = GuessKind(name);
+        r.ttl = 6 * 60 * 1000;
+        byContainer[container] = out.size();
+        out.push_back(r);
+    }
+    SetupDiDestroyDeviceInfoList(set);
+}
+
+// ================================================================== source 2: Razer
+static const USHORT kRazerVid = 0x1532;
+static const int kRazerLen = 91;   // report id + 90 byte Razer packet
+static std::map<std::wstring, BYTE> g_razerTid;
+
+// Sends one Razer power command (class 0x07) and returns the response.
+static bool RazerQuery(HANDLE h, const std::wstring& key, BYTE cmd, BYTE resp[kRazerLen])
+{
+    std::vector<BYTE> tids;
+    auto it = g_razerTid.find(key);
+    if (it != g_razerTid.end()) tids.push_back(it->second);
+    for (BYTE t : { 0x1F, 0x3F, 0xFF, 0x9F, 0x08 }) if (std::find(tids.begin(), tids.end(), t) == tids.end()) tids.push_back(t);
+
+    for (BYTE tid : tids)
+    {
+        BYTE req[kRazerLen] = {};
+        req[2] = tid;    // transaction id
+        req[6] = 0x02;   // data size
+        req[7] = 0x07;   // command class: power
+        req[8] = cmd;    // 0x80 battery, 0x84 charging
+        BYTE crc = 0;
+        for (int i = 3; i < 89; i++) crc ^= req[i];
+        req[89] = crc;
+        if (!HidD_SetFeature(h, req, kRazerLen)) continue;
+        for (int attempt = 0; attempt < 6; attempt++)
+        {
+            Sleep(60);
+            memset(resp, 0, kRazerLen);
+            if (!HidD_GetFeature(h, resp, kRazerLen)) break;
+            BYTE status = resp[1];
+            if (status == 0x01) continue;   // busy, ask again
+            if (status == 0x02 && resp[7] == 0x07 && resp[8] == cmd) { g_razerTid[key] = tid; return true; }
+            break;                           // wrong transaction id: try the next one
+        }
+    }
+    return false;
+}
+
+static void RazerRead(const std::vector<HidInfo>& all, std::vector<Reading>& out, std::wstring* diag)
+{
+    std::set<std::wstring> done;
+    for (const HidInfo& info : all)
+    {
+        if (info.vid != kRazerVid) continue;
+        if (info.featLen != kRazerLen)
+        {
+            if (diag)
+            {
+                wchar_t line[200];
+                swprintf(line, 200, L"%04X page=%04X usage=%04X feat=%d: skipped (not a 91 byte control collection)\r\n", info.pid, info.page, info.usage, info.featLen);
+                *diag += line;
+            }
+            continue;
+        }
+        wchar_t keyBuf[32]; swprintf(keyBuf, 32, L"razer:%04X", info.pid);
+        std::wstring key = keyBuf;
+        if (done.count(key)) continue;
+        HANDLE h = OpenHid(info.path);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        BYTE bat[kRazerLen], chg[kRazerLen];
+        bool ok = RazerQuery(h, key, 0x80, bat);
+        bool charging = ok && RazerQuery(h, key, 0x84, chg) && chg[10] == 1;
+        CloseHandle(h);
+        if (diag)
+        {
+            wchar_t line[300];
+            swprintf(line, 300, L"%04X \"%ls\": %ls\r\n", info.pid, info.product.c_str(), ok ? (L"answer " + Hex(bat, kRazerLen, 12)).c_str() : L"no answer");
+            *diag += line;
+            continue;
+        }
+        if (!ok) continue;
+        done.insert(key);
+        Reading r;
+        r.key = key;
+        r.name = info.product.empty() ? L"Razer device" : info.product;
+        r.charging = charging;
+        r.kind = GuessKind(r.name);
+        r.ttl = 20 * 60 * 1000;
+        int raw = bat[10];
+        if (raw == 0 && !charging) { r.pct = -1; r.stale = true; }   // asleep: keep last known value
+        else r.pct = (int)std::lround(raw * 100.0 / 255.0);
+        out.push_back(r);
+    }
+}
+
+// ================================================================== source 3: YUNZII 2.4 GHz receiver
+// VID/PID pairs of the 2.4 GHz receivers the YUNZII Driver talks to (taken from the driver).
+static const DWORD kDongles[] = {
+    0x31514011, 0x31514014, 0x31514017, 0x31514021, 0x31514027, 0x3151402D, 0x31514038, 0x31515006, 0x31515007, 0x31515008,
+    0x31515020, 0x31515026, 0x3151502B, 0x31515031, 0x31515037, 0x31515038, 0x3151503D, 0x3151503F, 0x31515040, 0x31515042,
+    0x31515045, 0x3151504B, 0x3151504E, 0x31515050, 0x31515055, 0x31515052, 0x3151505A, 0x31515072, 0x39AB7001, 0x25AA2008,
+    0x25AA4008, 0x25AA4018, 0x342DE3E0, 0x342DE3E1, 0x342DE3E2, 0x342DE3E6, 0x342DE3E7, 0x342DE3E8, 0x342DE3F5, 0x342DE3F6,
+    0x342DE3F7, 0x342DE3FB, 0x342DE3FC, 0x342DE3FD, 0x374AA205, 0x374AA217, 0x374AA220, 0x374AA223, 0x374AA226, 0x374AA229,
+    0x374AA234, 0x374AA237, 0x374AA251, 0x374AA263, 0x374AA268, 0x374AA311, 0x374AA314, 0x374AA319, 0x374AA322, 0x374AA329,
+    0x374AA355, 0x374AA364, 0x347AA302, 0x347AA305, 0x0DB0197E, 0x39AB9019, 0x379A1804, 0x379A1807, 0x38A90002, 0x145F0376,
+    0x145F038D, 0x145F03B5, 0x145F03B6, 0x38EE0000, 0x38EE0002, 0x391D1A04, 0x391D1A0E, 0x391D1A08, 0x391D1A13, 0x391D1A25,
+    0x391D1A2B, 0x391D2A07, 0x391D1A34, 0x0DB08E9A, 0x391D2A05, 0x14A5C045, 0x38EE0039 };
+
+static bool IsYunziiVendor(USHORT vid)
+{
+    for (DWORD d : kDongles) if ((d >> 16) == vid) return true;
+    return false;
+}
+
+static bool IsYunziiDongle(const HidInfo& i)
+{
+    DWORD id = ((DWORD)i.vid << 16) | i.pid;
+    if (std::find(std::begin(kDongles), std::end(kDongles), id) == std::end(kDongles)) return false;
+    return i.page == 0xFFFF && i.usage == 2 && i.featLen >= 10;
+}
+
+static void YunziiRead(const std::vector<HidInfo>& all, std::vector<Reading>& out, std::wstring* diag)
+{
+    for (const HidInfo& info : all)
+    {
+        if (!IsYunziiDongle(info)) continue;
+        HANDLE h = OpenHid(info.path);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        std::vector<BYTE> data;
+        std::vector<BYTE> req(info.featLen), resp(info.featLen);
+        for (int attempt = 0; attempt < 3 && data.empty(); attempt++)
+        {
+            std::fill(req.begin(), req.end(), 0);
+            req[1] = 0xF7;   // "receiver status" command
+            if (!HidD_SetFeature(h, req.data(), info.featLen)) { Sleep(50); continue; }
+            Sleep(15);
+            std::fill(resp.begin(), resp.end(), 0);
+            if (!HidD_GetFeature(h, resp.data(), info.featLen)) { Sleep(50); continue; }
+            const BYTE* d = resp.data() + 1;
+            if (diag) { *diag += L"F7 answer: " + Hex(resp.data(), resp.size(), 12) + L"\r\n"; }
+            int t = d[6];
+            if (t >= 1 && t <= 3 && d[1] <= 100 && d[2] <= 100) data.assign(d, d + info.featLen - 1);
+            else Sleep(50);
+        }
+        CloseHandle(h);
+        if (diag || data.empty()) continue;
+        int type = data[6];
+        wchar_t tag[16]; swprintf(tag, 16, L"%04X%04X", info.vid, info.pid);
+        if (type == 1 || type == 3)
+        {
+            Reading r;
+            r.key = std::wstring(L"yunzii-kb:") + tag;
+            r.name = L"YUNZII keyboard";
+            r.kind = KKeyboard;
+            r.ttl = 20 * 60 * 1000;
+            if (data[3] == 0) r.pct = data[1]; else { r.pct = -1; r.stale = true; }
+            out.push_back(r);
+        }
+        if (type == 2 || type == 3)
+        {
+            Reading r;
+            r.key = std::wstring(L"yunzii-mouse:") + tag;
+            r.name = L"YUNZII mouse";
+            r.kind = KMouse;
+            r.ttl = 20 * 60 * 1000;
+            if (data[4] == 0) r.pct = data[2]; else { r.pct = -1; r.stale = true; }
+            out.push_back(r);
+        }
+    }
+}
+
+// ================================================================== source 4: DualSense
+static bool IsDualSense(const HidInfo& i)
+{
+    return i.vid == 0x054C && (i.pid == 0x0CE6 || i.pid == 0x0DF2) && i.page == 0x0001 && i.usage == 0x0005 && i.inLen > 0;
+}
+
+// Returns the controller's status byte (low nibble = level, high nibble = charge state), or -1.
+static int DualSenseStatus(const HidInfo& info, std::wstring& how)
+{
+    HANDLE h = CreateFileW(info.path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { how = L"could not open (another app may have it exclusively)"; return -1; }
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::vector<BYTE> buf(info.inLen);
+    bool askedForFull = false;
+    int result = -1;
+    how = L"no battery report seen";
+    for (int i = 0; i < 12 && result < 0; i++)
+    {
+        OVERLAPPED ov = {};
+        ov.hEvent = ev;
+        ResetEvent(ev);
+        DWORD n = 0;
+        if (!ReadFile(h, buf.data(), (DWORD)buf.size(), nullptr, &ov) && GetLastError() != ERROR_IO_PENDING) break;
+        if (WaitForSingleObject(ev, 400) == WAIT_OBJECT_0) GetOverlappedResult(h, &ov, &n, FALSE);
+        else { CancelIoEx(h, &ov); GetOverlappedResult(h, &ov, &n, TRUE); n = 0; }
+        if (n > 0 && buf[0] == 0x01 && info.inLen == 64) { how = L"usb"; result = buf[53]; break; }
+        if (n > 0 && buf[0] == 0x31 && info.inLen >= 78) { how = L"bluetooth"; result = buf[54]; break; }
+        if (!askedForFull && info.featLen > 0)
+        {
+            // Over Bluetooth the controller starts in a basic mode without battery data.
+            // Reading feature report 0x05 switches it to full reports, like Steam and DS4Windows do.
+            askedForFull = true;
+            std::vector<BYTE> f(info.featLen);
+            f[0] = 0x05;
+            HidD_GetFeature(h, f.data(), info.featLen);
+        }
+    }
+    CloseHandle(ev);
+    CloseHandle(h);
+    return result;
+}
+
+static void DualSenseRead(const std::vector<HidInfo>& all, std::vector<Reading>& out, std::wstring* diag)
+{
+    for (const HidInfo& info : all)
+    {
+        if (!IsDualSense(info)) continue;
+        std::wstring how;
+        int status = DualSenseStatus(info, how);
+        if (diag)
+        {
+            wchar_t line[300];
+            swprintf(line, 300, L"%04X in=%d feat=%d: %ls status=%ls\r\n", info.pid, info.inLen, info.featLen, how.c_str(),
+                     status < 0 ? L"none" : Hex((BYTE*)&status, 1, 1).c_str());
+            *diag += line;
+            continue;
+        }
+        if (status < 0) continue;
+        int level = status & 0x0F, state = (status >> 4) & 0x0F;
+        Reading r;
+        if (state == 0x0 || state == 0x1) { r.pct = std::min(level * 10 + 5, 100); r.charging = state == 0x1; }
+        else if (state == 0x2) r.pct = 100;
+        else continue;
+        r.key = L"ds:" + Lower(info.path);
+        r.name = info.pid == 0x0DF2 ? L"DualSense Edge" : L"DualSense";
+        r.kind = KController;
+        r.ttl = 3 * 60 * 1000;
+        out.push_back(r);
+    }
+}
+
+static bool WantedVendor(USHORT v) { return v == kRazerVid || v == 0x054C || IsYunziiVendor(v); }
+
+// ================================================================== diagnostics (%APPDATA%\BatteryTray\diag.txt)
+static DWORD WINAPI DiagnosticsThread(LPVOID)
+{
+    std::wstring s;
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t head[100];
+    swprintf(head, 100, L"BatteryTray (native) diagnostics %04d-%02d-%02d %02d:%02d:%02d\r\n\r\n", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    s += head;
+    s += L"== Devices with a Windows battery value\r\n";
+    std::vector<Reading> dummy;
+    BluetoothRead(dummy, &s);
+    s += L"\r\n== HID collections (vid pid page usage in feat mi product)\r\n";
+    auto all = HidEnumerate([](USHORT) { return true; });
+    for (auto& h : all)
+    {
+        std::wstring mi;
+        size_t p = Lower(h.path).find(L"mi_");
+        if (p != std::wstring::npos && h.path.size() >= p + 5) mi = L" mi=" + h.path.substr(p + 3, 2);
+        wchar_t line[400];
+        swprintf(line, 400, L"%04X %04X page=%04X usage=%04X in=%d feat=%d%ls \"%ls\"\r\n", h.vid, h.pid, h.page, h.usage, h.inLen, h.featLen, mi.c_str(), h.product.c_str());
+        s += line;
+    }
+    s += L"\r\n== Razer probes\r\n";
+    RazerRead(all, dummy, &s);
+    s += L"\r\n== YUNZII receiver probes\r\n";
+    YunziiRead(all, dummy, &s);
+    s += L"\r\n== DualSense probes\r\n";
+    DualSenseRead(all, dummy, &s);
+    WriteFileUtf8(ConfigFolder() + L"\\diag.txt", s, false);
+    Log(L"diagnostics saved");
+    return 0;
+}
+
+// ================================================================== drawing helpers (anti-aliased, no GDI+)
+static float SdRoundRect(float px, float py, float x, float y, float w, float h, float r)
+{
+    float cx = x + w / 2, cy = y + h / 2, hw = w / 2, hh = h / 2;
+    r = std::min(r, std::min(hw, hh));
+    float qx = std::fabs(px - cx) - hw + r, qy = std::fabs(py - cy) - hh + r;
+    float ox = std::max(qx, 0.f), oy = std::max(qy, 0.f);
+    return std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.f) - r;
+}
+
+struct Pt { float x, y; };
+
+// lightning bolt in a 0..1 box
+static void BoltPoints(float x, float y, float w, float h, Pt out[6])
+{
+    const Pt u[6] = { { 0.62f, 0.00f }, { 0.10f, 0.58f }, { 0.45f, 0.58f }, { 0.36f, 1.00f }, { 0.90f, 0.40f }, { 0.55f, 0.40f } };
+    for (int i = 0; i < 6; i++) out[i] = { x + u[i].x * w, y + u[i].y * h };
+}
+
+static bool InPoly(const Pt* p, int n, float x, float y)
+{
+    bool in = false;
+    for (int i = 0, j = n - 1; i < n; j = i++)
+        if (((p[i].y > y) != (p[j].y > y)) && (x < (p[j].x - p[i].x) * (y - p[i].y) / (p[j].y - p[i].y) + p[i].x)) in = !in;
+    return in;
+}
+
+static float SegDist(float px, float py, Pt a, Pt b)
+{
+    float dx = b.x - a.x, dy = b.y - a.y;
+    float t = ((px - a.x) * dx + (py - a.y) * dy) / (dx * dx + dy * dy);
+    t = std::max(0.f, std::min(1.f, t));
+    float ex = a.x + t * dx - px, ey = a.y + t * dy - py;
+    return std::sqrt(ex * ex + ey * ey);
+}
+
+static float PolyEdgeDist(const Pt* p, int n, float x, float y)
+{
+    float d = 1e9f;
+    for (int i = 0, j = n - 1; i < n; j = i++) d = std::min(d, SegDist(x, y, p[j], p[i]));
+    return d;
+}
+
+// 32-bit top-down canvas (BGRA in memory)
+struct Canvas
+{
+    int w = 0, h = 0;
+    DWORD* px = nullptr;
+};
+
+// Blend a shape into an opaque canvas with 4x4 supersampling.
+template <class F>
+static void FillAA(Canvas& c, float x0, float y0, float x1, float y1, RGBA col, F inside)
+{
+    int ix0 = std::max(0, (int)std::floor(x0)), iy0 = std::max(0, (int)std::floor(y0));
+    int ix1 = std::min(c.w, (int)std::ceil(x1)), iy1 = std::min(c.h, (int)std::ceil(y1));
+    for (int y = iy0; y < iy1; y++)
+        for (int x = ix0; x < ix1; x++)
+        {
+            int hits = 0;
+            for (int sy = 0; sy < 4; sy++)
+                for (int sx = 0; sx < 4; sx++)
+                    if (inside(x + (sx + 0.5f) / 4.f, y + (sy + 0.5f) / 4.f)) hits++;
+            if (!hits) continue;
+            float a = col.a / 255.f * hits / 16.f;
+            DWORD& d = c.px[y * c.w + x];
+            BYTE db = d & 0xFF, dg = (d >> 8) & 0xFF, dr = (d >> 16) & 0xFF;
+            BYTE r = (BYTE)(col.r * a + dr * (1 - a) + 0.5f);
+            BYTE g = (BYTE)(col.g * a + dg * (1 - a) + 0.5f);
+            BYTE b = (BYTE)(col.b * a + db * (1 - a) + 0.5f);
+            d = 0xFF000000 | (r << 16) | (g << 8) | b;
+        }
+}
+
+static bool LightTaskbar()
+{
+    DWORD v = 0, size = sizeof(v);
+    return RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                        L"SystemUsesLightTheme", RRF_RT_REG_DWORD, nullptr, &v, &size) == ERROR_SUCCESS && v == 1;
+}
+
+// iPhone style tray icon: rounded battery filled to the lowest device's level,
+// green / yellow / red, with a bolt when that device is charging.
+static HICON MakeBatteryIcon(int size, int lowest, bool charging, bool light)
+{
+    const float S = (float)size;
+    const float stroke = S * 0.08f, bodyW = S * 0.875f, bodyH = S * 0.52f;
+    const float tipW = S * 0.07f, tipH = S * 0.21f, tipGap = S * 0.02f;
+    const float x0 = (S - (bodyW + tipGap + tipW)) / 2.f, y0 = (S - bodyH) / 2.f;
+    const float base = light ? 0.f : 255.f;
+    const float outA = (lowest < 0 ? 110 : 150) / 255.f;
+    const float inset = stroke + S * 0.045f, iw = bodyW - 2 * inset, ih = bodyH - 2 * inset;
+    const float fw = lowest > 0 ? std::max(ih * 0.6f, iw * std::min(100, lowest) / 100.f) : 0.f;
+    RGBA lc = LevelColor(lowest);
+    Pt bolt[6];
+    BoltPoints(x0 + bodyW / 2.f - bodyH * 0.30f, y0 + bodyH * 0.02f, bodyH * 0.60f, bodyH * 0.96f, bolt);
+    const bool showBolt = charging && lowest >= 0;
+    const float cut = S * 0.03f;
+
+    BITMAPV5HEADER bi = {};
+    bi.bV5Size = sizeof(bi);
+    bi.bV5Width = size;
+    bi.bV5Height = -size;
+    bi.bV5Planes = 1;
+    bi.bV5BitCount = 32;
+    bi.bV5Compression = BI_BITFIELDS;
+    bi.bV5RedMask = 0x00FF0000; bi.bV5GreenMask = 0x0000FF00; bi.bV5BlueMask = 0x000000FF; bi.bV5AlphaMask = 0xFF000000;
+    void* bits = nullptr;
+    HDC screen = GetDC(nullptr);
+    HBITMAP color = CreateDIBSection(screen, (BITMAPINFO*)&bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, screen);
+    DWORD* px = (DWORD*)bits;
+
+    for (int y = 0; y < size; y++)
+        for (int x = 0; x < size; x++)
+        {
+            float ar = 0, ag = 0, ab = 0, aa = 0;   // premultiplied accumulators
+            for (int sy = 0; sy < 4; sy++)
+                for (int sx = 0; sx < 4; sx++)
+                {
+                    float fx = x + (sx + 0.5f) / 4.f, fy = y + (sy + 0.5f) / 4.f;
+                    float r = 0, g = 0, b = 0, a = 0;
+                    auto over = [&](float cr, float cg, float cb, float ca) {
+                        r = cr * ca + r * (1 - ca); g = cg * ca + g * (1 - ca); b = cb * ca + b * (1 - ca); a = ca + a * (1 - ca);
+                    };
+                    float d = SdRoundRect(fx, fy, x0 + stroke / 2, y0 + stroke / 2, bodyW - stroke, bodyH - stroke, bodyH * 0.30f);
+                    if (std::fabs(d) <= stroke / 2) over(base, base, base, outA);
+                    if (SdRoundRect(fx, fy, x0 + bodyW + tipGap, (S - tipH) / 2.f, tipW, tipH, tipW / 2.f) <= 0) over(base, base, base, outA);
+                    if (fw > 0 && SdRoundRect(fx, fy, x0 + inset, y0 + inset, fw, ih, ih * 0.28f) <= 0) over(lc.r, lc.g, lc.b, 1.f);
+                    if (showBolt)
+                    {
+                        bool in = InPoly(bolt, 6, fx, fy);
+                        if (in) { r = base; g = base; b = base; a = 1.f; }
+                        else if (PolyEdgeDist(bolt, 6, fx, fy) <= cut) { r = g = b = a = 0; }   // transparent cut-out edge
+                    }
+                    ar += r * a; ag += g * a; ab += b * a; aa += a;
+                }
+            float A = aa / 16.f;
+            DWORD out = 0;
+            if (A > 0)
+            {
+                BYTE R = (BYTE)std::min(255.f, ar / aa + 0.5f), G = (BYTE)std::min(255.f, ag / aa + 0.5f), B = (BYTE)std::min(255.f, ab / aa + 0.5f);
+                out = ((DWORD)(A * 255 + 0.5f) << 24) | (R << 16) | (G << 8) | B;
+            }
+            px[y * size + x] = out;
+        }
+
+    std::vector<BYTE> maskBits(((size + 15) / 16) * 2 * size, 0);
+    HBITMAP mask = CreateBitmap(size, size, 1, 1, maskBits.data());
+    ICONINFO ii = { TRUE, 0, 0, mask, color };
+    HICON icon = CreateIconIndirect(&ii);
+    DeleteObject(mask);
+    DeleteObject(color);
+    return icon;
+}
+
+// ================================================================== app state
+#define WM_TRAY (WM_APP + 1)
+#define WM_RESULTS (WM_APP + 2)
+enum { ID_REFRESH = 101, ID_STARTUP, ID_RENAME, ID_DIAG, ID_EXIT };
+static const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static const wchar_t* kAppName = L"BatteryTray";
+
+static HINSTANCE g_inst;
+static HWND g_host, g_popup;
+static UINT g_taskbarCreated;
+static NOTIFYICONDATAW g_nid;
+static HICON g_icon;
+static std::wstring g_iconState;
+static std::map<std::wstring, Reading> g_cache;
+static std::set<std::wstring> g_warned;
+static std::vector<Reading> g_shown;   // what the panel draws
+static ULONGLONG g_lastHidden = 0;
+static bool g_closeHover = false;
+static float g_s = 1.f;
+static HFONT g_fTitle, g_fName, g_fSmall, g_fPct, g_fGlyph;
+static HANDLE g_wake;
+static std::atomic<bool> g_quit(false);
+static std::atomic<int> g_tick(0);
+
+static int Px(float v) { return (int)std::lround(v * g_s); }
+
+static void TrimMemory() { EmptyWorkingSet(GetCurrentProcess()); }
+
+// ================================================================== worker thread
+static DWORD WINAPI Worker(LPVOID)
+{
+    while (!g_quit)
+    {
+        int tick = g_tick++;
+        auto fresh = new std::vector<Reading>();
+        bool btPolled = tick % 5 == 0;   // scanning every Windows device is the costliest check
+        if (btPolled) BluetoothRead(*fresh, nullptr);
+        auto hids = HidEnumerate(WantedVendor);
+        DualSenseRead(hids, *fresh, nullptr);
+        if (tick % 2 == 0)
+        {
+            RazerRead(hids, *fresh, nullptr);
+            YunziiRead(hids, *fresh, nullptr);
+        }
+        if (GetEnvironmentVariableW(L"BATTERYTRAY_DEMO", nullptr, 0))   // sample devices for testing the look
+        {
+            struct { const wchar_t* k; const wchar_t* n; int p; bool c, st; Kind kind; } demo[] = {
+                { L"d1", L"DeathAdder V4 Pro", 79, false, false, KMouse }, { L"d2", L"YUNZII keyboard", 70, false, true, KKeyboard },
+                { L"d3", L"DualSense", 5, true, false, KController }, { L"d4", L"DualSense", 75, false, false, KController } };
+            for (auto& d : demo) { Reading r; r.key = d.k; r.name = d.n; r.pct = d.p; r.charging = d.c; r.stale = d.st; r.kind = d.kind; r.ttl = 600000; fresh->push_back(r); }
+        }
+        if (!PostMessageW(g_host, WM_RESULTS, btPolled, (LPARAM)fresh)) delete fresh;
+        WaitForSingleObject(g_wake, 60000);
+    }
+    return 0;
+}
+
+// ================================================================== startup with Windows
+static bool StartupEnabled()
+{
+    return RegGetValueW(HKEY_CURRENT_USER, kRunKey, kAppName, RRF_RT_REG_SZ, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+}
+
+static void ToggleStartup()
+{
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKey, 0, KEY_SET_VALUE | KEY_QUERY_VALUE, &k) != ERROR_SUCCESS) return;
+    if (StartupEnabled()) RegDeleteValueW(k, kAppName);
+    else
+    {
+        wchar_t exe[MAX_PATH];
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring v = L"\"" + std::wstring(exe) + L"\"";
+        RegSetValueExW(k, kAppName, 0, REG_SZ, (const BYTE*)v.c_str(), (DWORD)((v.size() + 1) * sizeof(wchar_t)));
+    }
+    RegCloseKey(k);
+}
+
+// ================================================================== list for display
+static std::vector<Reading> Sorted()
+{
+    std::vector<Reading> raw;
+    for (auto& kv : g_cache) raw.push_back(kv.second);   // map is already sorted by key
+    std::map<std::wstring, int> counts, idx;
+    for (auto& r : raw) counts[r.name]++;
+    std::vector<Reading> list;
+    for (auto& r : raw)
+    {
+        std::wstring base = r.name;
+        if (counts[base] > 1) base += L" " + std::to_wstring(++idx[base]);
+        std::wstring shown;
+        if (!DisplayName(base, shown)) continue;
+        Reading c = r;
+        c.name = shown;
+        if (c.kind == KOther) c.kind = GuessKind(shown);
+        list.push_back(c);
+    }
+    std::sort(list.begin(), list.end(), [](const Reading& a, const Reading& b) {
+        if (a.kind != b.kind) return a.kind < b.kind;
+        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+    });
+    return list;
+}
+
+// ================================================================== popup panel
+static SIZE PopupSize(size_t rows)
+{
+    return { Px(300), Px(52) + (int)std::max<size_t>(1, rows) * Px(50) + Px(14) };
+}
+
+static RECT CloseRect(int w)
+{
+    int d = Px(26);
+    return { w - Px(10) - d, Px(10), w - Px(10), Px(10) + d };
+}
+
+static const wchar_t* Glyph(Kind k)
+{
+    switch (k)
+    {
+    case KMouse: return L"\xE962";
+    case KKeyboard: return L"\xE765";
+    case KController: return L"\xE7FC";
+    case KHeadset: return L"\xE7F6";
+    default: return L"\xE772";
+    }
+}
+
+static HFONT MakeFont(const wchar_t* face, float pt, int weight)
+{
+    HDC dc = GetDC(nullptr);
+    int dpi = GetDeviceCaps(dc, LOGPIXELSY);
+    ReleaseDC(nullptr, dc);
+    return CreateFontW(-(int)std::lround(pt * dpi / 72.0), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                       CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
+}
+
+static HFONT MakeGlyphFont()
+{
+    HDC dc = GetDC(nullptr);
+    for (const wchar_t* face : { L"Segoe Fluent Icons", L"Segoe MDL2 Assets" })
+    {
+        HFONT f = MakeFont(face, 13.f, FW_NORMAL);
+        HGDIOBJ old = SelectObject(dc, f);
+        wchar_t got[LF_FACESIZE] = {};
+        GetTextFaceW(dc, LF_FACESIZE, got);
+        SelectObject(dc, old);
+        if (_wcsicmp(got, face) == 0) { ReleaseDC(nullptr, dc); return f; }
+        DeleteObject(f);
+    }
+    ReleaseDC(nullptr, dc);
+    return MakeFont(L"Segoe UI Symbol", 13.f, FW_NORMAL);
+}
+
+static void PaintPopup(HDC target, int w, int h)
+{
+    const COLORREF fg = RGB(240, 240, 240), dim = RGB(160, 160, 160);
+    const RGBA bg = { 32, 32, 32, 255 }, track = { 60, 60, 60, 255 };
+
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HDC mem = CreateCompatibleDC(target);
+    HBITMAP bmp = CreateDIBSection(target, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+    Canvas c{ w, h, (DWORD*)bits };
+    for (int i = 0; i < w * h; i++) c.px[i] = 0xFF000000 | (bg.r << 16) | (bg.g << 8) | bg.b;
+
+    // ---- text (GDI, ClearType on the opaque background)
+    SetBkMode(mem, TRANSPARENT);
+    SelectObject(mem, g_fTitle);
+    SetTextColor(mem, fg);
+    TextOutW(mem, Px(17), Px(15), L"Battery", 7);
+
+    float y = (float)Px(52);
+    if (g_shown.empty())
+    {
+        SelectObject(mem, g_fName);
+        SetTextColor(mem, dim);
+        TextOutW(mem, Px(17), (int)y + Px(15), L"Looking for devices...", 22);
+    }
+    const int textX = Px(50), right = w - Px(16);
+    std::vector<float> rowY;
+    for (const Reading& r : g_shown)
+    {
+        rowY.push_back(y);
+        SelectObject(mem, g_fGlyph);
+        SetTextColor(mem, dim);
+        TextOutW(mem, Px(15), (int)y + Px(10), Glyph(r.kind), 1);
+
+        std::wstring pct = r.pct < 0 ? L"--" : std::to_wstring(r.pct) + L"%";
+        SelectObject(mem, g_fPct);
+        SetTextColor(mem, r.stale ? dim : fg);
+        SIZE psz; GetTextExtentPoint32W(mem, pct.c_str(), (int)pct.size(), &psz);
+        TextOutW(mem, right - psz.cx, (int)y + Px(7), pct.c_str(), (int)pct.size());
+
+        SelectObject(mem, g_fName);
+        SetTextColor(mem, fg);
+        RECT nr = { textX + Px(2), (int)y + Px(7), right - psz.cx - Px(6), (int)y + Px(28) };
+        DrawTextW(mem, r.name.c_str(), (int)r.name.size(), &nr, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | DT_LEFT | DT_TOP);
+        if (r.stale)
+        {
+            SIZE nsz; GetTextExtentPoint32W(mem, r.name.c_str(), (int)r.name.size(), &nsz);
+            wchar_t tbuf[32] = {};
+            GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &r.seenLocal, L"h:mm tt", tbuf, 32);
+            std::wstring sub = std::wstring(L"asleep \x00B7 ") + tbuf;
+            SelectObject(mem, g_fSmall);
+            SetTextColor(mem, dim);
+            // never run into the percentage: clip with "..." if there is not enough room
+            RECT sr = { std::min<LONG>(nr.right, textX + Px(2) + nsz.cx + Px(6)), (int)y + Px(9), nr.right, (int)y + Px(28) };
+            if (sr.right - sr.left > Px(20))
+                DrawTextW(mem, sub.c_str(), (int)sub.size(), &sr, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | DT_LEFT | DT_TOP);
+        }
+        y += Px(50);
+    }
+    GdiFlush();
+
+    // ---- shapes (anti-aliased, drawn straight into the pixels)
+    RECT cr = CloseRect(w);
+    float ccx = (cr.left + cr.right) / 2.f, ccy = (cr.top + cr.bottom) / 2.f, arm = Px(4.5f) * 1.f, th = std::max(1.4f, 1.6f * g_s) / 2.f;
+    RGBA xc = g_closeHover ? RGBA{ 255, 255, 255, 255 } : RGBA{ 160, 160, 160, 255 };
+    Pt a1 = { ccx - arm, ccy - arm }, b1 = { ccx + arm, ccy + arm }, a2 = { ccx - arm, ccy + arm }, b2 = { ccx + arm, ccy - arm };
+    FillAA(c, ccx - arm - 2, ccy - arm - 2, ccx + arm + 2, ccy + arm + 2, xc, [&](float px, float py) {
+        return SegDist(px, py, a1, b1) <= th || SegDist(px, py, a2, b2) <= th;
+    });
+
+    for (size_t i = 0; i < g_shown.size(); i++)
+    {
+        const Reading& r = g_shown[i];
+        float ry = rowY[i];
+        if (r.charging)
+        {
+            // small bolt badge at the bottom right of the device icon
+            float cx = (float)Px(36), cy = ry + Px(32), rad = (float)Px(7);
+            FillAA(c, cx - rad, cy - rad, cx + rad, cy + rad, bg, [&](float px, float py) {
+                return (px - cx) * (px - cx) + (py - cy) * (py - cy) <= rad * rad;
+            });
+            Pt bolt[6];
+            BoltPoints(cx - Px(4), cy - Px(5.5f), (float)Px(8), (float)Px(11), bolt);
+            FillAA(c, cx - rad, cy - rad, cx + rad, cy + rad, LevelColor(100), [&](float px, float py) { return InPoly(bolt, 6, px, py); });
+        }
+        float bx = (float)(textX + Px(2)), by = ry + Px(31), bw = (float)(right - textX - Px(2)), bh = (float)Px(6), br = (float)Px(3);
+        FillAA(c, bx, by, bx + bw, by + bh, track, [&](float px, float py) { return SdRoundRect(px, py, bx, by, bw, bh, br) <= 0; });
+        if (r.pct > 0)
+        {
+            float fw = std::max(bh, bw * r.pct / 100.f);
+            FillAA(c, bx, by, bx + fw, by + bh, LevelColor(r.stale ? -1 : r.pct), [&](float px, float py) { return SdRoundRect(px, py, bx, by, fw, bh, br) <= 0; });
+        }
+    }
+
+    BitBlt(target, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+static void HidePopup()
+{
+    if (!IsWindowVisible(g_popup)) return;
+    ShowWindow(g_popup, SW_HIDE);
+    g_closeHover = false;
+    g_lastHidden = GetTickCount64();
+    TrimMemory();
+}
+
+static LRESULT CALLBACK PopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc; GetClientRect(hwnd, &rc);
+        PaintPopup(dc, rc.right, rc.bottom);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    case WM_ACTIVATE:
+        if (LOWORD(wp) == WA_INACTIVE) HidePopup();
+        return 0;
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE) HidePopup();
+        return 0;
+    case WM_MOUSEMOVE:
+    {
+        RECT rc; GetClientRect(hwnd, &rc);
+        RECT cr = CloseRect(rc.right);
+        POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        bool h = PtInRect(&cr, p) != 0;
+        if (h != g_closeHover) { g_closeHover = h; InvalidateRect(hwnd, &cr, FALSE); }
+        TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE, hwnd, 0 };
+        TrackMouseEvent(&t);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (g_closeHover) { g_closeHover = false; InvalidateRect(hwnd, nullptr, FALSE); }
+        return 0;
+    case WM_SETCURSOR:
+        SetCursor(LoadCursorW(nullptr, g_closeHover ? IDC_HAND : IDC_ARROW));
+        return TRUE;
+    case WM_LBUTTONUP:
+    {
+        RECT rc; GetClientRect(hwnd, &rc);
+        RECT cr = CloseRect(rc.right);
+        POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        if (PtInRect(&cr, p)) HidePopup();
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// Where the tray icon is. If it sits in the "show hidden icons" flyout, return the whole flyout
+// so the panel opens above it instead of covering it.
+static RECT TrayAnchor()
+{
+    RECT icon = {};
+    NOTIFYICONIDENTIFIER id = { sizeof(id) };
+    id.hWnd = g_host;
+    id.uID = 1;
+    if (FAILED(Shell_NotifyIconGetRect(&id, &icon)) || icon.right <= icon.left)
+    {
+        POINT c; GetCursorPos(&c);
+        icon = { c.x - 8, c.y - 8, c.x + 8, c.y + 8 };
+    }
+    POINT mid = { (icon.left + icon.right) / 2, (icon.top + icon.bottom) / 2 };
+    for (const wchar_t* cls : { L"TopLevelWindowForOverflowXamlIsland", L"NotifyIconOverflowWindow" })
+    {
+        HWND h = FindWindowW(cls, nullptr);
+        RECT f;
+        if (h && IsWindowVisible(h) && GetWindowRect(h, &f) && PtInRect(&f, mid)) return f;
+    }
+    return icon;
+}
+
+static void PlacePopup(const RECT& anchor, SIZE sz)
+{
+    POINT mid = { (anchor.left + anchor.right) / 2, (anchor.top + anchor.bottom) / 2 };
+    MONITORINFO mi = { sizeof(mi) };
+    GetMonitorInfoW(MonitorFromPoint(mid, MONITOR_DEFAULTTONEAREST), &mi);
+    RECT wa = mi.rcWork, b = mi.rcMonitor;
+    int gap = Px(10), x, y;
+    if (wa.bottom < b.bottom)        // taskbar at the bottom (normal)
+    {
+        x = mid.x - sz.cx / 2;
+        y = anchor.top - sz.cy - gap;
+        if (y < wa.top + gap) { y = wa.bottom - sz.cy - gap; x = anchor.left - sz.cx - gap; }
+    }
+    else if (wa.top > b.top)         // taskbar at the top
+    {
+        x = mid.x - sz.cx / 2;
+        y = anchor.bottom + gap;
+        if (y + sz.cy > wa.bottom - gap) { y = wa.top + gap; x = anchor.left - sz.cx - gap; }
+    }
+    else if (wa.left > b.left) { x = anchor.right + gap; y = mid.y - sz.cy / 2; }   // taskbar on the left
+    else { x = anchor.left - sz.cx - gap; y = mid.y - sz.cy / 2; }                   // taskbar on the right
+    x = std::max<int>(wa.left + gap, std::min<int>(x, wa.right - sz.cx - gap));
+    y = std::max<int>(wa.top + gap, std::min<int>(y, wa.bottom - sz.cy - gap));
+    SetWindowPos(g_popup, HWND_TOPMOST, x, y, sz.cx, sz.cy, SWP_SHOWWINDOW);
+}
+
+static void TogglePopup()
+{
+    if (IsWindowVisible(g_popup)) { HidePopup(); return; }
+    if (GetTickCount64() - g_lastHidden < 300) return;   // the click that just closed it
+    g_shown = Sorted();
+    PlacePopup(TrayAnchor(), PopupSize(g_shown.size()));
+    SetForegroundWindow(g_popup);
+    InvalidateRect(g_popup, nullptr, FALSE);
+}
+
+// ================================================================== tray icon + results
+static void AddTrayIcon()
+{
+    g_nid = {};
+    g_nid.cbSize = sizeof(g_nid);
+    g_nid.hWnd = g_host;
+    g_nid.uID = 1;
+    g_nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    g_nid.uCallbackMessage = WM_TRAY;
+    g_nid.hIcon = g_icon;
+    wcscpy_s(g_nid.szTip, L"Battery: checking...");
+    Shell_NotifyIconW(NIM_ADD, &g_nid);
+}
+
+static void SetIcon(int lowest, bool charging)
+{
+    int size = GetSystemMetrics(SM_CXSMICON);
+    bool light = LightTaskbar();
+    std::wstring state = std::to_wstring(lowest) + L"|" + (charging ? L"1" : L"0") + L"|" + (light ? L"1" : L"0") + L"|" + std::to_wstring(size);
+    if (state == g_iconState) return;
+    g_iconState = state;
+    HICON old = g_icon;
+    g_icon = MakeBatteryIcon(size, lowest, charging, light);
+    g_nid.hIcon = g_icon;
+    g_nid.uFlags = NIF_ICON;
+    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+    if (old) DestroyIcon(old);
+}
+
+static std::wstring ShortName(std::wstring n)
+{
+    if (n.rfind(L"Razer ", 0) == 0) n = n.substr(6);
+    return n.size() > 18 ? n.substr(0, 17) + L"." : n;
+}
+
+static void Apply(std::vector<Reading>& fresh, bool btPolled)
+{
+    ULONGLONG now = GetTickCount64();
+    SYSTEMTIME local; GetLocalTime(&local);
+    std::set<std::wstring> seenBt;
+    for (Reading& r : fresh)
+    {
+        r.seen = now;
+        r.seenLocal = local;
+        if (r.key.rfind(L"bt:", 0) == 0) seenBt.insert(r.key);
+        auto it = g_cache.find(r.key);
+        if (r.stale && it != g_cache.end() && it->second.pct >= 0) { it->second.stale = true; continue; }   // keep last known number
+        g_cache[r.key] = r;
+    }
+    for (auto it = g_cache.begin(); it != g_cache.end();)
+    {
+        bool expired = now - it->second.seen > it->second.ttl;
+        bool btGone = btPolled && it->first.rfind(L"bt:", 0) == 0 && !seenBt.count(it->first);
+        it = (expired || btGone) ? g_cache.erase(it) : std::next(it);
+    }
+
+    std::vector<Reading> list = Sorted();
+    int lowest = -1;
+    bool lowestCharging = false;
+    std::wstring tip;
+    for (const Reading& r : list)
+    {
+        if (!r.stale && r.pct >= 0 && (lowest < 0 || r.pct < lowest)) { lowest = r.pct; lowestCharging = r.charging; }
+        std::wstring part = ShortName(r.name) + L" " + (r.pct < 0 ? L"--" : std::to_wstring(r.pct) + L"%");
+        if (tip.size() + part.size() + 2 < 127) { if (!tip.empty()) tip += L", "; tip += part; }
+        if (!r.stale && r.pct >= 0)
+        {
+            if (r.pct <= 15 && !r.charging && !g_warned.count(r.key))
+            {
+                // one low battery warning per device, reset after it is charged again
+                g_warned.insert(r.key);
+                NOTIFYICONDATAW n = g_nid;
+                n.uFlags = NIF_INFO;
+                n.dwInfoFlags = NIIF_WARNING;
+                wcscpy_s(n.szInfoTitle, L"Low battery");
+                std::wstring body = r.name + L" is at " + std::to_wstring(r.pct) + L"%";
+                wcsncpy_s(n.szInfo, body.c_str(), _TRUNCATE);
+                Shell_NotifyIconW(NIM_MODIFY, &n);
+            }
+            else if (r.pct >= 30) g_warned.erase(r.key);
+        }
+    }
+    if (tip.empty()) tip = L"No battery devices found";
+    wcsncpy_s(g_nid.szTip, tip.c_str(), _TRUNCATE);
+    g_nid.uFlags = NIF_TIP;
+    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
+    SetIcon(lowest, lowestCharging);
+
+    if (IsWindowVisible(g_popup))
+    {
+        size_t before = g_shown.size();
+        g_shown = list;
+        if (before != list.size())
+        {
+            // keep the bottom edge where it is so the panel never grows over the taskbar
+            RECT wr; GetWindowRect(g_popup, &wr);
+            SIZE sz = PopupSize(list.size());
+            SetWindowPos(g_popup, nullptr, wr.left, wr.bottom - sz.cy, sz.cx, sz.cy, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        InvalidateRect(g_popup, nullptr, FALSE);
+    }
+    TrimMemory();
+}
+
+static void ShowMenu()
+{
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, ID_REFRESH, L"Refresh now");
+    AppendMenuW(m, MF_STRING | (StartupEnabled() ? MF_CHECKED : 0), ID_STARTUP, L"Start with Windows");
+    AppendMenuW(m, MF_STRING, ID_RENAME, L"Rename or hide devices...");
+    AppendMenuW(m, MF_STRING, ID_DIAG, L"Save diagnostics");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, ID_EXIT, L"Exit");
+    POINT p; GetCursorPos(&p);
+    SetForegroundWindow(g_host);
+    TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, p.x, p.y, 0, g_host, nullptr);
+    PostMessageW(g_host, WM_NULL, 0, 0);
+    DestroyMenu(m);
+}
+
+static LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == g_taskbarCreated && g_taskbarCreated) { g_iconState.clear(); AddTrayIcon(); return 0; }   // Explorer restarted
+    switch (msg)
+    {
+    case WM_TRAY:
+        if (lp == WM_LBUTTONUP) TogglePopup();
+        else if (lp == WM_RBUTTONUP) ShowMenu();
+        return 0;
+    case WM_RESULTS:
+    {
+        auto fresh = (std::vector<Reading>*)lp;
+        Apply(*fresh, wp != 0);
+        delete fresh;
+        return 0;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wp))
+        {
+        case ID_REFRESH: g_tick = 0; SetEvent(g_wake); break;
+        case ID_STARTUP: ToggleStartup(); break;
+        case ID_RENAME: ShellExecuteW(nullptr, L"open", L"notepad.exe", (L"\"" + NamesFile() + L"\"").c_str(), nullptr, SW_SHOWNORMAL); break;
+        case ID_DIAG: { HANDLE t = CreateThread(nullptr, 0, DiagnosticsThread, nullptr, 0, nullptr); if (t) CloseHandle(t); break; }
+        case ID_EXIT: DestroyWindow(hwnd); break;
+        }
+        return 0;
+    case WM_SETTINGCHANGE:
+        g_iconState.clear();   // taskbar theme may have changed: redraw the icon on the next update
+        return 0;
+    case WM_DESTROY:
+        g_quit = true;
+        SetEvent(g_wake);
+        Shell_NotifyIconW(NIM_DELETE, &g_nid);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+// ================================================================== entry
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
+{
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"BatteryTray_single_instance");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    g_inst = inst;
+
+    // DPI: system aware (crisp text and icon at your display scale)
+    typedef BOOL(WINAPI * SetCtx)(HANDLE);
+    if (auto f = (SetCtx)(void*)GetProcAddress(GetModuleHandleW(L"user32"), "SetProcessDpiAwarenessContext")) f((HANDLE)-2);
+    else SetProcessDPIAware();
+
+    // Windows 11 efficiency mode (the leaf in Task Manager) + below normal priority: never competes with games
+    struct PPTS { ULONG Version, ControlMask, StateMask; } pt = { 1, 1, 1 };
+    typedef BOOL(WINAPI * SetInfo)(HANDLE, int, LPVOID, DWORD);
+    if (auto f = (SetInfo)(void*)GetProcAddress(GetModuleHandleW(L"kernel32"), "SetProcessInformation")) f(GetCurrentProcess(), 4, &pt, sizeof(pt));
+    SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+
+    HDC dc = GetDC(nullptr);
+    g_s = GetDeviceCaps(dc, LOGPIXELSX) / 96.f;
+    ReleaseDC(nullptr, dc);
+    g_fTitle = MakeFont(L"Segoe UI", 10.5f, FW_SEMIBOLD);
+    g_fName = MakeFont(L"Segoe UI", 9.75f, FW_NORMAL);
+    g_fSmall = MakeFont(L"Segoe UI", 8.25f, FW_NORMAL);
+    g_fPct = MakeFont(L"Segoe UI", 9.75f, FW_SEMIBOLD);
+    g_fGlyph = MakeGlyphFont();
+    EnsureNamesFile();
+
+    WNDCLASSEXW wc = { sizeof(wc) };
+    wc.lpfnWndProc = HostProc;
+    wc.hInstance = inst;
+    wc.lpszClassName = L"BatteryTrayHost";
+    RegisterClassExW(&wc);
+    WNDCLASSEXW pc = { sizeof(pc) };
+    pc.style = CS_DROPSHADOW;
+    pc.lpfnWndProc = PopupProc;
+    pc.hInstance = inst;
+    pc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    pc.lpszClassName = L"BatteryTrayPanel";
+    RegisterClassExW(&pc);
+
+    g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    g_host = CreateWindowExW(0, L"BatteryTrayHost", L"BatteryTray", 0, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
+    g_popup = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"BatteryTrayPanel", L"Battery", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, inst, nullptr);
+    int round = 2;
+    DwmSetWindowAttribute(g_popup, 33, &round, sizeof(round));   // Windows 11 rounded corners
+
+    g_icon = MakeBatteryIcon(GetSystemMetrics(SM_CXSMICON), -1, false, LightTaskbar());
+    AddTrayIcon();
+
+    g_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HANDLE worker = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
+    SetThreadPriority(worker, THREAD_PRIORITY_BELOW_NORMAL);
+
+    MSG m;
+    while (GetMessageW(&m, nullptr, 0, 0) > 0)
+    {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    WaitForSingleObject(worker, 3000);
+    CloseHandle(worker);
+    if (mutex) CloseHandle(mutex);
+    return 0;
+}
