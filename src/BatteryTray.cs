@@ -1366,9 +1366,9 @@ namespace BatteryTray
                     Color baseCol = light ? Color.FromArgb(0, 0, 0) : Color.FromArgb(255, 255, 255);
                     Color outline = Color.FromArgb(lowest < 0 ? 110 : 150, baseCol);
 
-                    float stroke = S * 0.085f;
-                    float bodyW = S * 0.875f, bodyH = S * 0.625f;   // 25% taller than before, full slot width
-                    float tipW = S * 0.07f, tipH = S * 0.25f, tipGap = S * 0.02f;
+                    float stroke = S * 0.08f;
+                    float bodyW = S * 0.875f, bodyH = S * 0.52f;     // slimmer, sleeker proportions   // 25% taller than before, full slot width
+                    float tipW = S * 0.07f, tipH = S * 0.21f, tipGap = S * 0.02f;
                     float x0 = (S - (bodyW + tipGap + tipW)) / 2f, y0 = (S - bodyH) / 2f;
                     var body = new RectangleF(x0 + stroke / 2, y0 + stroke / 2, bodyW - stroke, bodyH - stroke);
 
