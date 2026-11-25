@@ -1,4 +1,4 @@
-// BatteryTray: one small tray icon that shows the battery level of your wireless gear.
+﻿// BatteryTray: one small tray icon that shows the battery level of your wireless gear.
 // Sources:
 //   1. Bluetooth devices: the same battery value Windows shows in Settings > Bluetooth & devices (DualSense etc.)
 //   2. Razer wireless devices: Razer's standard HID battery command (no Synapse needed)
@@ -122,6 +122,26 @@ namespace BatteryTray
         public struct WINCOMPATTRDATA { public int Attribute; public IntPtr Data; public int SizeOfData; }
         [DllImport("user32.dll")]
         public static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WINCOMPATTRDATA data);
+        [StructLayout(LayoutKind.Sequential)]
+        public struct POINT { public int x, y; }
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SIZE { public int cx, cy; }
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        public struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT dst, ref SIZE size, IntPtr hdcSrc, ref POINT src, int key, ref BLENDFUNCTION blend, int flags);
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetDC(IntPtr hwnd);
+        [DllImport("user32.dll")]
+        public static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
+        [DllImport("gdi32.dll")]
+        public static extern IntPtr CreateCompatibleDC(IntPtr dc);
+        [DllImport("gdi32.dll")]
+        public static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+        [DllImport("gdi32.dll")]
+        public static extern bool DeleteObject(IntPtr obj);
+        [DllImport("gdi32.dll")]
+        public static extern bool DeleteDC(IntPtr dc);
         [StructLayout(LayoutKind.Sequential)]
         public struct MARGINS { public int Left, Right, Top, Bottom; }
         [DllImport("dwmapi.dll")]
@@ -804,20 +824,13 @@ namespace BatteryTray
         float s = 1f;
         Font titleFont, nameFont, smallFont, pctFont, glyphFont;
         public DateTime LastHidden = DateTime.MinValue;
-        bool glass = false; // true when Windows 11 frosted glass (acrylic) is active
+        bool blur = false;        // true when Windows is blurring what is behind the panel
+        bool closeHover = false;
 
-        static bool IsWindows11()
-        {
-            try
-            {
-                using (RegistryKey k = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion", false))
-                {
-                    int build;
-                    return k != null && int.TryParse(Convert.ToString(k.GetValue("CurrentBuildNumber")), out build) && build >= 22621;
-                }
-            }
-            catch { return false; }
-        }
+        // ---- glass look, tweak these to taste (0-255) ----
+        const int GlassDarkTint = 40;     // dark wash under the content: higher = darker, easier to read
+        const int GlassSheenTop = 30;     // white sheen at the top, fading down
+        const int GlassEdgeBright = 160;  // brightness of the lit edge at the top left
 
         public Popup()
         {
@@ -825,8 +838,6 @@ namespace BatteryTray
             ShowInTaskbar = false;
             TopMost = true;
             StartPosition = FormStartPosition.Manual;
-            BackColor = Color.FromArgb(32, 32, 32);
-            DoubleBuffered = true;
             using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) s = g.DpiX / 96f;
             titleFont = new Font("Segoe UI Semibold", 10.5f);
             nameFont = new Font("Segoe UI", 9.75f);
@@ -846,8 +857,8 @@ namespace BatteryTray
             get
             {
                 CreateParams cp = base.CreateParams;
-                if (!IsWindows11()) cp.ClassStyle |= 0x20000;  // square drop shadow only on older Windows
-                cp.ExStyle |= 0x80;        // tool window: never in Alt+Tab
+                cp.ExStyle |= 0x80;      // tool window: never in Alt+Tab
+                cp.ExStyle |= 0x80000;   // layered: we hand Windows a picture with real transparency
                 return cp;
             }
         }
@@ -855,43 +866,13 @@ namespace BatteryTray
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            try
-            {
-                int on = 1;
-                Native.DwmSetWindowAttribute(Handle, 20, ref on, 4);      // dark mode frame
-                int round = 2;
-                Native.DwmSetWindowAttribute(Handle, 33, ref round, 4);   // rounded corners
-                if (IsWindows11())
-                {
-                    var m = new Native.MARGINS { Left = -1, Right = -1, Top = -1, Bottom = -1 };
-                    // 1) plain blur behind the window: no gray acrylic layer, so it stays see-through like glass
-                    if (EnableBlur())
-                    {
-                        int none = 1;
-                        Native.DwmSetWindowAttribute(Handle, 38, ref none, 4);
-                        glass = Native.DwmExtendFrameIntoClientArea(Handle, ref m) == 0;
-                    }
-                    // 2) fallback: Windows acrylic
-                    if (!glass)
-                    {
-                        int acrylic = 3;
-                        if (Native.DwmSetWindowAttribute(Handle, 38, ref acrylic, 4) == 0)
-                            glass = Native.DwmExtendFrameIntoClientArea(Handle, ref m) == 0;
-                    }
-                }
-            }
-            catch { glass = false; }
+            blur = EnableBlur();
         }
-
-        // ---- glass look, tweak these to taste ----
-        const int GlassDarkTint = 34;     // 0-255: dark wash under the content (higher = darker, easier to read)
-        const int GlassSheenTop = 30;     // 0-255: white sheen at the top, fading down
-        const int GlassEdgeBright = 150;  // 0-255: brightness of the lit edge at the top left
 
         bool EnableBlur()
         {
             var accent = new Native.ACCENT_POLICY();
-            accent.AccentState = 3; // ACCENT_ENABLE_BLURBEHIND
+            accent.AccentState = 3; // ACCENT_ENABLE_BLURBEHIND: plain blur, no gray layer
             int size = Marshal.SizeOf(typeof(Native.ACCENT_POLICY));
             IntPtr ptr = Marshal.AllocHGlobal(size);
             try
@@ -907,55 +888,63 @@ namespace BatteryTray
             finally { Marshal.FreeHGlobal(ptr); }
         }
 
-        protected override void OnPaintBackground(PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            if (glass)
-            {
-                g.Clear(Color.Transparent); // let the blurred desktop show through
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                Rectangle rc = ClientRectangle;
-                using (var b = new SolidBrush(Color.FromArgb(GlassDarkTint, 0, 0, 0))) g.FillRectangle(b, rc);
-                // soft light falling from the top
-                using (var sheen = new LinearGradientBrush(new Rectangle(0, 0, rc.Width, rc.Height + 1),
-                           Color.FromArgb(GlassSheenTop, 255, 255, 255), Color.FromArgb(3, 255, 255, 255), LinearGradientMode.Vertical))
-                    g.FillRectangle(sheen, rc);
-                // specular edge: bright at the top left, fading toward the bottom right
-                var edgeRect = new RectangleF(0.5f, 0.5f, rc.Width - 1.5f, rc.Height - 1.5f);
-                using (var edgeBrush = new LinearGradientBrush(new Rectangle(0, 0, rc.Width + 1, rc.Height + 1),
-                           Color.FromArgb(GlassEdgeBright, 255, 255, 255), Color.FromArgb(28, 255, 255, 255), LinearGradientMode.ForwardDiagonal))
-                using (var pen = new Pen(edgeBrush, Math.Max(1f, s)))
-                using (var path = Rounded(edgeRect, Px(8)))
-                    g.DrawPath(pen, path);
-            }
-            else
-            {
-                g.Clear(Color.FromArgb(32, 32, 32));
-            }
-        }
+        // WinForms never paints this window; Render() pushes our own picture instead.
+        protected override void OnPaintBackground(PaintEventArgs e) { }
+        protected override void OnPaint(PaintEventArgs e) { }
 
         protected override void OnDeactivate(EventArgs e)
         {
             base.OnDeactivate(e);
+            HideNow();
+        }
+
+        void HideNow()
+        {
             Hide();
             LastHidden = DateTime.Now;
+            closeHover = false;
         }
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
-            if (keyData == Keys.Escape) { Hide(); return true; }
+            if (keyData == Keys.Escape) { HideNow(); return true; }
             return base.ProcessCmdKey(ref msg, keyData);
         }
 
         int Px(float v) { return (int)Math.Round(v * s); }
+
+        Rectangle CloseRect
+        {
+            get { int d = Px(26); return new Rectangle(Width - Px(12) - d, Px(11), d, d); }
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            bool h = CloseRect.Contains(e.Location);
+            if (h != closeHover) { closeHover = h; Render(); }
+            Cursor = h ? Cursors.Hand : Cursors.Default;
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (closeHover) { closeHover = false; Render(); }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (e.Button == MouseButtons.Left && CloseRect.Contains(e.Location)) HideNow();
+        }
 
         public void SetItems(List<Reading> list, DateTime when)
         {
             items = list;
             updated = when;
             int rows = Math.Max(1, items.Count);
-            ClientSize = new Size(Px(300), Px(52) + rows * Px(50) + Px(14));
-            Invalidate();
+            Size = new Size(Px(300), Px(52) + rows * Px(50) + Px(14));
+            if (Visible) Render();
         }
 
         // anchor = the tray icon, or the whole "show hidden icons" flyout when the icon lives there
@@ -993,6 +982,7 @@ namespace BatteryTray
             x = Math.Max(wa.Left + gap, Math.Min(x, wa.Right - Width - gap));
             y = Math.Max(wa.Top + gap, Math.Min(y, wa.Bottom - Height - gap));
             Location = new Point(x, y);
+            Render();
             Show();
             Activate();
         }
@@ -1026,25 +1016,108 @@ namespace BatteryTray
 
         void DrawText(Graphics g, string t, Font f, Color c, RectangleF r, StringFormat sf)
         {
-            if (glass)
-                using (var sb = new SolidBrush(Color.FromArgb(c.A / 2, 0, 0, 0)))
-                    g.DrawString(t, f, sb, new RectangleF(r.X, r.Y + Math.Max(1f, s), r.Width, r.Height), sf);
+            // faint shadow keeps text readable over bright wallpapers
+            using (var sb = new SolidBrush(Color.FromArgb(c.A / 2, 0, 0, 0)))
+                g.DrawString(t, f, sb, new RectangleF(r.X, r.Y + Math.Max(1f, s), r.Width, r.Height), sf);
             using (var b = new SolidBrush(c)) g.DrawString(t, f, b, r, sf);
         }
 
         static RectangleF At(float x, float y) { return new RectangleF(x, y, 4000, 400); }
 
-        protected override void OnPaint(PaintEventArgs e)
+        // ---------------------------------------------------------- drawing
+        void Render()
         {
-            Graphics g = e.Graphics;
+            if (Width <= 0 || Height <= 0) return;
+            IntPtr hwnd = Handle; // makes sure the window exists
+            using (var bmp = new Bitmap(Width, Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            {
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    g.Clear(Color.Transparent);
+                    Draw(g, Width, Height);
+                }
+                Push(hwnd, bmp);
+            }
+            if (blur)
+            {
+                // clip the blur to the rounded shape
+                using (var path = Rounded(new RectangleF(0, 0, Width, Height), Px(10)))
+                {
+                    Region old = Region;
+                    Region = new Region(path);
+                    if (old != null) old.Dispose();
+                }
+            }
+        }
+
+        void Push(IntPtr hwnd, Bitmap bmp)
+        {
+            IntPtr screenDc = Native.GetDC(IntPtr.Zero);
+            IntPtr memDc = Native.CreateCompatibleDC(screenDc);
+            IntPtr hBmp = IntPtr.Zero, oldBmp = IntPtr.Zero;
+            try
+            {
+                hBmp = bmp.GetHbitmap(Color.FromArgb(0));
+                oldBmp = Native.SelectObject(memDc, hBmp);
+                var size = new Native.SIZE { cx = bmp.Width, cy = bmp.Height };
+                var src = new Native.POINT { x = 0, y = 0 };
+                var dst = new Native.POINT { x = Left, y = Top };
+                var blend = new Native.BLENDFUNCTION { BlendOp = 0, BlendFlags = 0, SourceConstantAlpha = 255, AlphaFormat = 1 };
+                Native.UpdateLayeredWindow(hwnd, screenDc, ref dst, ref size, memDc, ref src, 0, ref blend, 2);
+            }
+            finally
+            {
+                Native.ReleaseDC(IntPtr.Zero, screenDc);
+                if (hBmp != IntPtr.Zero) { Native.SelectObject(memDc, oldBmp); Native.DeleteObject(hBmp); }
+                Native.DeleteDC(memDc);
+            }
+        }
+
+        void Draw(Graphics g, int w, int h)
+        {
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            // ClearType needs an opaque background; on glass use grayscale smoothing so text keeps clean edges
-            g.TextRenderingHint = glass ? TextRenderingHint.AntiAliasGridFit : TextRenderingHint.ClearTypeGridFit;
-            Color fg = Color.FromArgb(245, 255, 255, 255);
-            Color dim = Color.FromArgb(glass ? 200 : 160, glass ? 255 : 160, glass ? 255 : 160, glass ? 255 : 160);
-            Color track = glass ? Color.FromArgb(50, 255, 255, 255) : Color.FromArgb(60, 60, 60);
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+
+            // ---- glass body
+            float radius = Px(10);
+            using (var shape = Rounded(new RectangleF(0, 0, w, h), radius))
+            {
+                if (blur)
+                {
+                    using (var b = new SolidBrush(Color.FromArgb(GlassDarkTint, 0, 0, 0))) g.FillPath(b, shape);
+                    using (var sheen = new LinearGradientBrush(new Rectangle(0, 0, w, h + 1),
+                               Color.FromArgb(GlassSheenTop, 255, 255, 255), Color.FromArgb(4, 255, 255, 255), LinearGradientMode.Vertical))
+                        g.FillPath(sheen, shape);
+                }
+                else
+                {
+                    using (var b = new SolidBrush(Color.FromArgb(242, 32, 32, 32))) g.FillPath(b, shape);
+                }
+            }
+            // specular edge: bright at the top left, fading toward the bottom right
+            using (var edgeBrush = new LinearGradientBrush(new Rectangle(0, 0, w + 1, h + 1),
+                       Color.FromArgb(blur ? GlassEdgeBright : 70, 255, 255, 255), Color.FromArgb(blur ? 30 : 20, 255, 255, 255), LinearGradientMode.ForwardDiagonal))
+            using (var pen = new Pen(edgeBrush, Math.Max(1f, s)))
+            using (var edge = Rounded(new RectangleF(0.5f * s, 0.5f * s, w - 1.5f * s, h - 1.5f * s), radius - 0.5f))
+                g.DrawPath(pen, edge);
+
+            Color fg = Color.FromArgb(250, 255, 255, 255);
+            Color dim = Color.FromArgb(200, 255, 255, 255);
+            Color track = Color.FromArgb(blur ? 50 : 40, 255, 255, 255);
 
             DrawText(g, "Battery", titleFont, fg, At(Px(16), Px(14)), null);
+
+            // ---- close button
+            Rectangle cr = CloseRect;
+            float ccx = cr.X + cr.Width / 2f, ccy = cr.Y + cr.Height / 2f, arm = Px(4.5f);
+            if (closeHover)
+                using (var b = new SolidBrush(Color.FromArgb(240, 255, 255, 255))) g.FillEllipse(b, cr);
+            using (var pen = new Pen(closeHover ? Color.FromArgb(255, 30, 30, 30) : dim, Math.Max(1.4f, 1.6f * s)))
+            {
+                pen.StartCap = LineCap.Round; pen.EndCap = LineCap.Round;
+                g.DrawLine(pen, ccx - arm, ccy - arm, ccx + arm, ccy + arm);
+                g.DrawLine(pen, ccx - arm, ccy + arm, ccx + arm, ccy - arm);
+            }
 
             float y = Px(52);
             if (items.Count == 0)
@@ -1061,23 +1134,21 @@ namespace BatteryTray
                 {
                     // small bolt badge at the bottom right of the device icon
                     float cx = Px(36), cy = y + Px(32), rad = Px(7);
-                    using (var b = new SolidBrush(glass ? Color.FromArgb(170, 20, 20, 20) : Color.FromArgb(32, 32, 32))) g.FillEllipse(b, cx - rad, cy - rad, rad * 2, rad * 2);
+                    using (var b = new SolidBrush(Color.FromArgb(200, 22, 22, 22))) g.FillEllipse(b, cx - rad, cy - rad, rad * 2, rad * 2);
                     using (var path = Util.Bolt(new RectangleF(cx - Px(4), cy - Px(5.5f), Px(8), Px(11))))
                     using (var b = new SolidBrush(Util.LevelColor(100))) g.FillPath(b, path);
                 }
                 float textX = Px(50);
-                float right = ClientSize.Width - Px(16);
+                float right = w - Px(16);
 
                 string pct = r.Percent < 0 ? "--" : r.Percent + "%";
                 SizeF psz = g.MeasureString(pct, pctFont);
                 DrawText(g, pct, pctFont, r.Stale ? dim : fg, At(right - psz.Width, y + Px(6)), null);
 
-                string sub = null;
-                if (r.Stale) sub = "asleep, last seen " + r.Seen.ToString("h:mm tt");
-                string name = r.Name;
+                string sub = r.Stale ? "asleep, last seen " + r.Seen.ToString("h:mm tt") : null;
                 using (var sf = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
-                    DrawText(g, name, nameFont, fg, new RectangleF(textX, y + Px(6), right - psz.Width - textX - Px(6), Px(22)), sf);
-                if (sub != null) DrawText(g, sub, smallFont, dim, At(textX + g.MeasureString(name, nameFont).Width + Px(2), y + Px(8)), null);
+                    DrawText(g, r.Name, nameFont, fg, new RectangleF(textX, y + Px(6), right - psz.Width - textX - Px(6), Px(22)), sf);
+                if (sub != null) DrawText(g, sub, smallFont, dim, At(textX + g.MeasureString(r.Name, nameFont).Width + Px(2), y + Px(8)), null);
 
                 RectangleF bar = new RectangleF(textX + Px(2), y + Px(31), right - textX - Px(2), Px(6));
                 using (var p = Rounded(bar, Px(3))) using (var b = new SolidBrush(track)) g.FillPath(b, p);
@@ -1348,9 +1419,9 @@ namespace BatteryTray
                     Color baseCol = light ? Color.FromArgb(0, 0, 0) : Color.FromArgb(255, 255, 255);
                     Color outline = Color.FromArgb(lowest < 0 ? 110 : 150, baseCol);
 
-                    float stroke = S * 0.075f;
-                    float bodyW = S * 0.84f, bodyH = S * 0.50f;
-                    float tipW = S * 0.075f, tipH = S * 0.20f, tipGap = S * 0.025f;
+                    float stroke = S * 0.085f;
+                    float bodyW = S * 0.875f, bodyH = S * 0.625f;   // 25% taller than before, full slot width
+                    float tipW = S * 0.07f, tipH = S * 0.25f, tipGap = S * 0.02f;
                     float x0 = (S - (bodyW + tipGap + tipW)) / 2f, y0 = (S - bodyH) / 2f;
                     var body = new RectangleF(x0 + stroke / 2, y0 + stroke / 2, bodyW - stroke, bodyH - stroke);
 
