@@ -56,7 +56,6 @@ struct Reading
     bool charging = false, stale = false;
     Kind kind = KOther;
     ULONGLONG seen = 0, ttl = 0;   // GetTickCount64 based
-    SYSTEMTIME seenLocal = {};
 };
 
 struct RGBA { BYTE r, g, b, a; };
@@ -790,7 +789,7 @@ static std::vector<Reading> g_shown;   // what the panel draws
 static ULONGLONG g_lastHidden = 0;
 static bool g_closeHover = false;
 static float g_s = 1.f;
-static HFONT g_fTitle, g_fName, g_fSmall, g_fPct, g_fGlyph;
+static HFONT g_fTitle, g_fName, g_fPct, g_fGlyph;
 static HANDLE g_wake;
 static std::atomic<bool> g_quit(false);
 static std::atomic<int> g_tick(0);
@@ -975,19 +974,6 @@ static void PaintPopup(HDC target, int w, int h)
         SetTextColor(mem, fg);
         RECT nr = { textX + Px(2), (int)y + Px(7), right - psz.cx - Px(6), (int)y + Px(28) };
         DrawTextW(mem, r.name.c_str(), (int)r.name.size(), &nr, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | DT_LEFT | DT_TOP);
-        if (r.stale)
-        {
-            SIZE nsz; GetTextExtentPoint32W(mem, r.name.c_str(), (int)r.name.size(), &nsz);
-            wchar_t tbuf[32] = {};
-            GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &r.seenLocal, L"h:mm tt", tbuf, 32);
-            std::wstring sub = std::wstring(L"asleep \x00B7 ") + tbuf;
-            SelectObject(mem, g_fSmall);
-            SetTextColor(mem, dim);
-            // never run into the percentage: clip with "..." if there is not enough room
-            RECT sr = { std::min<LONG>(nr.right, textX + Px(2) + nsz.cx + Px(6)), (int)y + Px(9), nr.right, (int)y + Px(28) };
-            if (sr.right - sr.left > Px(20))
-                DrawTextW(mem, sub.c_str(), (int)sub.size(), &sr, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | DT_LEFT | DT_TOP);
-        }
         y += Px(50);
     }
     GdiFlush();
@@ -1005,16 +991,29 @@ static void PaintPopup(HDC target, int w, int h)
     {
         const Reading& r = g_shown[i];
         float ry = rowY[i];
-        if (r.charging)
+        if (r.charging || r.stale)
         {
-            // small bolt badge at the bottom right of the device icon
+            // small badge at the bottom right of the device icon: green bolt while charging, grey moon while asleep
             float cx = (float)Px(36), cy = ry + Px(32), rad = (float)Px(7);
             FillAA(c, cx - rad, cy - rad, cx + rad, cy + rad, bg, [&](float px, float py) {
                 return (px - cx) * (px - cx) + (py - cy) * (py - cy) <= rad * rad;
             });
-            Pt bolt[6];
-            BoltPoints(cx - Px(4), cy - Px(5.5f), (float)Px(8), (float)Px(11), bolt);
-            FillAA(c, cx - rad, cy - rad, cx + rad, cy + rad, LevelColor(100), [&](float px, float py) { return InPoly(bolt, 6, px, py); });
+            if (r.charging)
+            {
+                Pt bolt[6];
+                BoltPoints(cx - Px(4), cy - Px(5.5f), (float)Px(8), (float)Px(11), bolt);
+                FillAA(c, cx - rad, cy - rad, cx + rad, cy + rad, LevelColor(100), [&](float px, float py) { return InPoly(bolt, 6, px, py); });
+            }
+            else
+            {
+                // crescent: a disc with a second, offset disc cut out of its upper right
+                float mr = Px(5.f) * 1.f, ox = cx + Px(2.4f), oy = cy - Px(2.f), cr2 = mr * 0.82f;
+                FillAA(c, cx - rad, cy - rad, cx + rad, cy + rad, LevelColor(-1), [&](float px, float py) {
+                    bool inMoon = (px - cx) * (px - cx) + (py - cy) * (py - cy) <= mr * mr;
+                    bool inCut = (px - ox) * (px - ox) + (py - oy) * (py - oy) <= cr2 * cr2;
+                    return inMoon && !inCut;
+                });
+            }
         }
         float bx = (float)(textX + Px(2)), by = ry + Px(31), bw = (float)(right - textX - Px(2)), bh = (float)Px(6), br = (float)Px(3);
         FillAA(c, bx, by, bx + bw, by + bh, track, [&](float px, float py) { return SdRoundRect(px, py, bx, by, bw, bh, br) <= 0; });
@@ -1186,12 +1185,10 @@ static std::wstring ShortName(std::wstring n)
 static void Apply(std::vector<Reading>& fresh, bool btPolled)
 {
     ULONGLONG now = GetTickCount64();
-    SYSTEMTIME local; GetLocalTime(&local);
     std::set<std::wstring> seenBt;
     for (Reading& r : fresh)
     {
         r.seen = now;
-        r.seenLocal = local;
         if (r.key.rfind(L"bt:", 0) == 0) seenBt.insert(r.key);
         auto it = g_cache.find(r.key);
         if (r.stale && it != g_cache.end() && it->second.pct >= 0) { it->second.stale = true; continue; }   // keep last known number
@@ -1330,7 +1327,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     ReleaseDC(nullptr, dc);
     g_fTitle = MakeFont(L"Segoe UI", 10.5f, FW_SEMIBOLD);
     g_fName = MakeFont(L"Segoe UI", 9.75f, FW_NORMAL);
-    g_fSmall = MakeFont(L"Segoe UI", 8.25f, FW_NORMAL);
     g_fPct = MakeFont(L"Segoe UI", 9.75f, FW_SEMIBOLD);
     g_fGlyph = MakeGlyphFont();
     EnsureNamesFile();

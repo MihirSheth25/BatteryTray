@@ -16,8 +16,9 @@ the YUNZII Driver and Steam do not need to stay open just to check a battery lev
 
 - **One glance:** the tray icon is an iOS style battery filled to the level of the lowest device,
   green from 50%, yellow from 20% and red below that, with a bolt while that device charges.
-- **Panel:** left click for every device with its level, a charging badge and an "asleep" label
-  for devices that are sleeping. The panel opens above the hidden icons flyout instead of covering it.
+- **Panel:** left click for every device with its level. A green bolt badge marks a device that is
+  charging and a grey moon badge marks one that is asleep. The panel opens above the hidden icons
+  flyout instead of covering it.
 - **Low battery alert:** one Windows notification per device at 15%, reset once it is charged again.
 - **Tiny footprint:** a single 290 KB native executable with no runtime. About 1.7 MB working set,
   2.5 MB private memory, Windows 11 efficiency mode and below normal priority.
@@ -87,7 +88,7 @@ A background thread checks the devices and posts the results to the UI thread.
 | Source | Interval | Notes |
 | --- | --- | --- |
 | DualSense | 1 minute | Over Bluetooth the controller starts in a basic mode without battery data. BatteryTray reads feature report `0x05` once to enable full reports, which is what Steam and DS4Windows do on every connection. |
-| Razer, YUNZII | 2 minutes | Sleeping devices keep their last known level and show as asleep. The receivers answer for sleeping devices, so checking never wakes them. |
+| Razer, YUNZII | 2 minutes | Sleeping devices keep their last known level and get a moon badge. The receivers answer for sleeping devices, so checking never wakes them. |
 | Windows Bluetooth value | 5 minutes | Scans every device on the PC, so it runs least often. |
 
 Everything is drawn without GDI+: shapes are anti-aliased with 4x4 supersampling straight into a
