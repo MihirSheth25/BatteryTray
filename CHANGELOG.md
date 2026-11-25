@@ -1,0 +1,56 @@
+# Changelog
+
+All notable changes to this project are documented here.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
+[Semantic Versioning](https://semver.org/).
+
+## [1.0.0] - 2026-11-25
+
+### Changed
+- Rewrote the app in native C++ with plain Win32 and no GDI+.
+  Private memory dropped from 23.8 MB to 2.5 MB and the executable is a single 290 KB file.
+- The "last seen" label for sleeping devices is shorter and can no longer overlap the percentage.
+
+### Added
+- The tray icon comes back automatically when Windows Explorer restarts.
+- `BATTERYTRAY_DEMO=1` adds sample devices for layout work.
+- GitHub Actions build, with releases published from version tags.
+
+## [0.4.0] - 2026-11-25 (C#)
+
+### Changed
+- Slimmer tray battery icon.
+- The panel is created on demand and freed when it closes.
+- Diagnostics only run when requested from the menu.
+- The full Windows device scan runs every 5 minutes instead of every minute.
+- The tray icon is only redrawn when the level, charging state or taskbar theme changes.
+- Runs in Windows 11 efficiency mode at below normal priority.
+
+### Removed
+- Acrylic and glass panel experiments, back to the solid dark panel.
+
+## [0.3.0] - 2026-11-24 (C#)
+
+### Added
+- Close button in the panel.
+
+### Changed
+- Larger tray icon.
+- Removed the "updated" time from the panel header.
+
+## [0.2.0] - 2026-11-23 (C#)
+
+### Added
+- iOS style tray battery icon colored by the lowest device, with a charging bolt.
+- Charging badge on each device in the panel.
+- The panel opens above the hidden icons flyout instead of covering it.
+
+## [0.1.0] - 2026-11-22 (C#)
+
+### Added
+- Tray app with a panel listing every device.
+- Razer, YUNZII receiver, DualSense and Windows Bluetooth battery readers.
+- Rename or hide devices with `names.txt`.
+- Low battery notifications, Start with Windows and diagnostics.
+
+[1.0.0]: https://github.com/MihirSheth25/BatteryTray/releases/tag/v1.0.0
