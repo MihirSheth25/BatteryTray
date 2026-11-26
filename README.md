@@ -62,7 +62,7 @@ To keep the icon visible on the taskbar instead of under the `^` arrow:
 | --- | --- |
 | Left click the icon | Open or close the panel |
 | Hover the icon | One line summary of every device |
-| Right click the icon | Refresh now, Start with Windows, Overlay shortcut, Rename or hide devices, Save diagnostics, Exit |
+| Right click the icon | Menu styled like the panel: Refresh now, Start with Windows (toggle), Overlay shortcut, Rename or hide devices, Save diagnostics, Exit |
 | Right click a "Not connected" device | Forget it |
 | `Esc`, the X button or clicking elsewhere | Close the panel |
 | **Ctrl+Alt+V** (changeable) | Show the overlay for 5 seconds, press again to hide it |

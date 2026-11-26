@@ -836,7 +836,7 @@ struct Known   // every device ever seen, kept in %APPDATA%\BatteryTray\devices.
 struct RowHit { RECT rc; std::wstring key; };
 
 static HINSTANCE g_inst;
-static HWND g_host, g_popup, g_overlay, g_settings;
+static HWND g_host, g_popup, g_overlay, g_settings, g_menu;
 static UINT g_taskbarCreated;
 static NOTIFYICONDATAW g_nid;
 static HICON g_icon;
@@ -851,7 +851,8 @@ static std::vector<RowHit> g_offHits;
 static ULONGLONG g_lastHidden = 0;
 static bool g_closeHover = false;
 static float g_s = 1.f;
-static HFONT g_fTitle, g_fName, g_fSmall, g_fPct, g_fGlyph;
+static HFONT g_fTitle, g_fName, g_fSmall, g_fPct, g_fGlyph, g_fGlyphSm;
+static void ShowForgetMenu(const std::wstring& key, POINT screenPt);
 static HANDLE g_wake;
 static std::atomic<bool> g_quit(false);
 static std::atomic<int> g_tick(0);
@@ -1080,12 +1081,12 @@ static HFONT MakeFont(const wchar_t* face, float pt, int weight)
                        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
 }
 
-static HFONT MakeGlyphFont()
+static HFONT MakeGlyphFont(float pt = 13.f)
 {
     HDC dc = GetDC(nullptr);
     for (const wchar_t* face : { L"Segoe Fluent Icons", L"Segoe MDL2 Assets" })
     {
-        HFONT f = MakeFont(face, 13.f, FW_NORMAL);
+        HFONT f = MakeFont(face, pt, FW_NORMAL);
         HGDIOBJ old = SelectObject(dc, f);
         wchar_t got[LF_FACESIZE] = {};
         GetTextFaceW(dc, LF_FACESIZE, got);
@@ -1094,7 +1095,7 @@ static HFONT MakeGlyphFont()
         DeleteObject(f);
     }
     ReleaseDC(nullptr, dc);
-    return MakeFont(L"Segoe UI Symbol", 13.f, FW_NORMAL);
+    return MakeFont(L"Segoe UI Symbol", pt, FW_NORMAL);
 }
 
 // Layout (in 96 dpi units): header 52, a connected row 50, the "Not connected" label 30, a not connected row 34.
@@ -1289,7 +1290,7 @@ static LRESULT CALLBACK PopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_ERASEBKGND: return 1;
     case WM_ACTIVATE:
-        if (LOWORD(wp) == WA_INACTIVE) HidePopup();
+        if (LOWORD(wp) == WA_INACTIVE && (HWND)lp != g_menu) HidePopup();   // the Forget menu keeps it open
         return 0;
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE) HidePopup();
@@ -1326,18 +1327,9 @@ static LRESULT CALLBACK PopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         for (const RowHit& hit : g_offHits)
         {
             if (!PtInRect(&hit.rc, p)) continue;
-            HMENU m = CreatePopupMenu();
-            AppendMenuW(m, MF_STRING, ID_FORGET, L"Forget this device");
             POINT sp = p;
             ClientToScreen(hwnd, &sp);
-            int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, sp.x, sp.y, 0, hwnd, nullptr);
-            DestroyMenu(m);
-            if (cmd == ID_FORGET)
-            {
-                g_known.erase(hit.key);
-                SaveKnown();
-                RefreshPopup();
-            }
+            ShowForgetMenu(hit.key, sp);
             break;
         }
         return 0;
@@ -1838,6 +1830,279 @@ static void OpenSettings()
     SetForegroundWindow(g_settings);
 }
 
+// ================================================================== menus (tray menu, "Forget this device")
+// Drawn like the panel instead of using the Windows menu.
+struct MenuItem
+{
+    int id = 0;
+    const wchar_t* glyph = nullptr;
+    std::wstring text, detail;   // detail: grey text on the right
+    bool toggle = false, on = false, separator = false;
+};
+static std::vector<MenuItem> g_menuItems;
+static int g_menuHover = -1;
+static bool g_menuFromPanel = false;    // opened from the panel: keep the panel open while it shows
+static std::wstring g_menuKey;          // the device a "Forget" menu is about
+
+static int MenuRowH(const MenuItem& m) { return m.separator ? Px(9) : Px(36); }
+
+static SIZE MenuSize()
+{
+    int h = Px(6) * 2;
+    for (auto& m : g_menuItems) h += MenuRowH(m);
+    return { Px(g_menuFromPanel ? 200 : 272), h };
+}
+
+static RECT MenuRowRect(int i, int w)
+{
+    int y = Px(6);
+    for (int k = 0; k < i; k++) y += MenuRowH(g_menuItems[k]);
+    return { Px(5), y, w - Px(5), y + MenuRowH(g_menuItems[i]) };
+}
+
+static int MenuHit(POINT p, int w)
+{
+    for (int i = 0; i < (int)g_menuItems.size(); i++)
+    {
+        if (g_menuItems[i].separator) continue;
+        RECT r = MenuRowRect(i, w);
+        if (PtInRect(&r, p)) return i;
+    }
+    return -1;
+}
+
+static void BuildTrayMenu()
+{
+    g_menuItems.clear();
+    auto add = [](int id, const wchar_t* glyph, const wchar_t* text) { MenuItem m; m.id = id; m.glyph = glyph; m.text = text; g_menuItems.push_back(m); return &g_menuItems.back(); };
+    add(ID_REFRESH, L"\xE72C", L"Refresh now");
+    MenuItem* st = add(ID_STARTUP, L"\xE768", L"Start with Windows");
+    st->toggle = true;
+    st->on = StartupEnabled();
+    add(ID_SHORTCUT, L"\xE765", L"Overlay shortcut")->detail = g_hkEnabled ? ShortcutText(g_hkMods, g_hkVk) : L"Off";
+    add(ID_RENAME, L"\xE8AC", L"Rename or hide devices");
+    add(ID_DIAG, L"\xE9D9", L"Save diagnostics");
+    MenuItem sep; sep.separator = true; g_menuItems.push_back(sep);
+    add(ID_EXIT, L"\xE7E8", L"Exit");
+}
+
+static void PaintMenu(HDC target, int w, int h)
+{
+    const COLORREF fg = RGB(240, 240, 240), dim = RGB(160, 160, 160);
+    const RGBA bg = { 32, 32, 32, 255 };
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HDC mem = CreateCompatibleDC(target);
+    HBITMAP bmp = CreateDIBSection(target, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+    Canvas c{ w, h, (DWORD*)bits };
+    for (int i = 0; i < w * h; i++) c.px[i] = 0xFF000000 | (bg.r << 16) | (bg.g << 8) | bg.b;
+
+    // shapes: hover highlight, separators, toggles
+    for (int i = 0; i < (int)g_menuItems.size(); i++)
+    {
+        const MenuItem& m = g_menuItems[i];
+        RECT r = MenuRowRect(i, w);
+        if (m.separator)
+        {
+            float y = (r.top + r.bottom) / 2.f;
+            FillAA(c, (float)Px(12), y - 1, (float)(w - Px(12)), y + 1, RGBA{ 58, 58, 58, 255 }, [&](float, float py) { return std::fabs(py - y) <= 0.5f * g_s; });
+            continue;
+        }
+        if (i == g_menuHover)
+        {
+            float x = (float)r.left, y = (float)r.top, bw = (float)(r.right - r.left), bh = (float)(r.bottom - r.top), rad = (float)Px(6);
+            FillAA(c, x, y, x + bw, y + bh, RGBA{ 50, 50, 50, 255 }, [&](float px, float py) { return SdRoundRect(px, py, x, y, bw, bh, rad) <= 0; });
+        }
+        if (m.toggle)
+        {
+            float tw = (float)Px(34), th = (float)Px(19), x = (float)(r.right - Px(10)) - tw, y = (r.top + r.bottom) / 2.f - th / 2;
+            FillAA(c, x, y, x + tw, y + th, m.on ? LevelColor(100) : RGBA{ 72, 72, 72, 255 }, [&](float px, float py) { return SdRoundRect(px, py, x, y, tw, th, th / 2) <= 0; });
+            float kr = th / 2 - Px(2.5f), kx = m.on ? x + tw - th / 2 : x + th / 2, ky = y + th / 2;
+            FillAA(c, kx - kr - 1, ky - kr - 1, kx + kr + 1, ky + kr + 1, RGBA{ 255, 255, 255, 255 }, [&](float px, float py) { return (px - kx) * (px - kx) + (py - ky) * (py - ky) <= kr * kr; });
+        }
+    }
+    GdiFlush();
+
+    SetBkMode(mem, TRANSPARENT);
+    for (int i = 0; i < (int)g_menuItems.size(); i++)
+    {
+        const MenuItem& m = g_menuItems[i];
+        if (m.separator) continue;
+        RECT r = MenuRowRect(i, w);
+        bool hot = i == g_menuHover;
+        if (m.glyph)
+        {
+            SelectObject(mem, g_fGlyphSm);
+            SetTextColor(mem, hot ? fg : dim);
+            RECT gr = { r.left + Px(6), r.top, r.left + Px(32), r.bottom };
+            DrawTextW(mem, m.glyph, 1, &gr, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        }
+        int right = r.right - Px(10);
+        if (!m.detail.empty())
+        {
+            SelectObject(mem, g_fSmall);
+            SetTextColor(mem, dim);
+            RECT dr = { r.left, r.top, right, r.bottom };
+            DrawTextW(mem, m.detail.c_str(), (int)m.detail.size(), &dr, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
+            SIZE ds; GetTextExtentPoint32W(mem, m.detail.c_str(), (int)m.detail.size(), &ds);
+            right -= ds.cx + Px(8);
+        }
+        if (m.toggle) right -= Px(42);
+        SelectObject(mem, g_fName);
+        SetTextColor(mem, fg);
+        RECT tr = { r.left + (m.glyph ? Px(38) : Px(10)), r.top, right, r.bottom };
+        DrawTextW(mem, m.text.c_str(), (int)m.text.size(), &tr, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+
+    BitBlt(target, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+static void HideMenu()
+{
+    if (!IsWindowVisible(g_menu)) return;
+    ShowWindow(g_menu, SW_HIDE);
+    g_menuHover = -1;
+}
+
+static void MenuActivate(int i)
+{
+    if (i < 0 || i >= (int)g_menuItems.size() || g_menuItems[i].separator) return;
+    MenuItem& m = g_menuItems[i];
+    if (m.id == ID_STARTUP)
+    {
+        // flips in place, the menu stays open
+        ToggleStartup();
+        m.on = StartupEnabled();
+        InvalidateRect(g_menu, nullptr, FALSE);
+        return;
+    }
+    int id = m.id;
+    bool fromPanel = g_menuFromPanel;
+    HideMenu();
+    if (id == ID_FORGET)
+    {
+        g_known.erase(g_menuKey);
+        SaveKnown();
+        if (fromPanel) { SetForegroundWindow(g_popup); RefreshPopup(); }
+        return;
+    }
+    PostMessageW(g_host, WM_COMMAND, id, 0);
+}
+
+static LRESULT CALLBACK MenuProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc; GetClientRect(hwnd, &rc);
+        PaintMenu(dc, rc.right, rc.bottom);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    case WM_MOUSEMOVE:
+    {
+        RECT rc; GetClientRect(hwnd, &rc);
+        POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        int h = MenuHit(p, rc.right);
+        if (h != g_menuHover) { g_menuHover = h; InvalidateRect(hwnd, nullptr, FALSE); }
+        TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE, hwnd, 0 };
+        TrackMouseEvent(&t);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (g_menuHover >= 0) { g_menuHover = -1; InvalidateRect(hwnd, nullptr, FALSE); }
+        return 0;
+    case WM_LBUTTONUP:
+    {
+        RECT rc; GetClientRect(hwnd, &rc);
+        POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        MenuActivate(MenuHit(p, rc.right));
+        return 0;
+    }
+    case WM_KEYDOWN:
+    {
+        int n = (int)g_menuItems.size();
+        if (wp == VK_ESCAPE) { bool fromPanel = g_menuFromPanel; HideMenu(); if (fromPanel) SetForegroundWindow(g_popup); return 0; }
+        if (wp == VK_RETURN || wp == VK_SPACE) { MenuActivate(g_menuHover); return 0; }
+        if (wp == VK_DOWN || wp == VK_UP)
+        {
+            int step = wp == VK_DOWN ? 1 : -1, i = g_menuHover;
+            if (i < 0) i = step > 0 ? -1 : 0;   // first press: top item going down, bottom item going up
+            for (int k = 0; k < n; k++)
+            {
+                i = (i + step + n) % n;
+                if (!g_menuItems[i].separator) break;
+            }
+            g_menuHover = i;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_ACTIVATE:
+        if (LOWORD(wp) == WA_INACTIVE)
+        {
+            bool fromPanel = g_menuFromPanel;
+            HideMenu();
+            if (fromPanel && (HWND)lp != g_popup) HidePopup();   // clicked somewhere else: close the panel too
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void ShowMenuAt(POINT at)
+{
+    SIZE sz = MenuSize();
+    MONITORINFO mi = { sizeof(mi) };
+    GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mi);
+    RECT wa = mi.rcWork;
+    int x = at.x, y = at.y - sz.cy;                      // open upward from the pointer, like the taskbar's menus
+    if (y < wa.top) y = at.y;
+    if (x + sz.cx > wa.right) x = at.x - sz.cx;
+    x = std::max<int>(wa.left, std::min<int>(x, wa.right - sz.cx));
+    y = std::max<int>(wa.top, std::min<int>(y, wa.bottom - sz.cy));
+    g_menuHover = -1;
+    SetWindowPos(g_menu, HWND_TOPMOST, x, y, sz.cx, sz.cy, SWP_SHOWWINDOW);
+    SetForegroundWindow(g_menu);
+    InvalidateRect(g_menu, nullptr, FALSE);
+}
+
+static void ShowTrayMenu()
+{
+    if (IsWindowVisible(g_menu)) { HideMenu(); return; }
+    g_menuFromPanel = false;
+    BuildTrayMenu();
+    POINT p; GetCursorPos(&p);
+    ShowMenuAt(p);
+}
+
+static void ShowForgetMenu(const std::wstring& key, POINT screenPt)
+{
+    g_menuFromPanel = true;
+    g_menuKey = key;
+    g_menuItems.clear();
+    MenuItem m;
+    m.id = ID_FORGET;
+    m.glyph = L"\xE74D";
+    m.text = L"Forget this device";
+    g_menuItems.push_back(m);
+    SIZE sz = MenuSize();
+    ShowMenuAt({ screenPt.x, screenPt.y + sz.cy });   // open downward from the pointer
+}
+
 // ================================================================== tray icon + results
 static void AddTrayIcon()
 {
@@ -1965,24 +2230,6 @@ static void Apply(std::vector<Reading>& fresh, bool btPolled)
     TrimMemory();
 }
 
-static void ShowMenu()
-{
-    std::wstring shortcut = L"Overlay shortcut (" + (g_hkEnabled ? ShortcutText(g_hkMods, g_hkVk) : std::wstring(L"off")) + L")...";
-    HMENU m = CreatePopupMenu();
-    AppendMenuW(m, MF_STRING, ID_REFRESH, L"Refresh now");
-    AppendMenuW(m, MF_STRING | (StartupEnabled() ? MF_CHECKED : 0), ID_STARTUP, L"Start with Windows");
-    AppendMenuW(m, MF_STRING, ID_SHORTCUT, shortcut.c_str());
-    AppendMenuW(m, MF_STRING, ID_RENAME, L"Rename or hide devices...");
-    AppendMenuW(m, MF_STRING, ID_DIAG, L"Save diagnostics");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, ID_EXIT, L"Exit");
-    POINT p; GetCursorPos(&p);
-    SetForegroundWindow(g_host);
-    TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, p.x, p.y, 0, g_host, nullptr);
-    PostMessageW(g_host, WM_NULL, 0, 0);
-    DestroyMenu(m);
-}
-
 static void SaveOnExit()
 {
     FILETIME nowFt = NowFt();
@@ -1997,7 +2244,7 @@ static LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
     case WM_TRAY:
         if (lp == WM_LBUTTONUP) TogglePopup();
-        else if (lp == WM_RBUTTONUP) ShowMenu();
+        else if (lp == WM_RBUTTONUP) ShowTrayMenu();
         return 0;
     case WM_HOTKEY:
         if (wp == kOverlayHotkey) ToggleOverlay();
@@ -2064,6 +2311,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     g_fSmall = MakeFont(L"Segoe UI", 8.25f, FW_NORMAL);
     g_fPct = MakeFont(L"Segoe UI", 9.75f, FW_SEMIBOLD);
     g_fGlyph = MakeGlyphFont();
+    g_fGlyphSm = MakeGlyphFont(11.f);
     EnsureNamesFile();
     LoadKnown();
     LoadSettings();
@@ -2081,6 +2329,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     pc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     pc.lpszClassName = L"BatteryTrayPanel";
     RegisterClassExW(&pc);
+    WNDCLASSEXW mc = { sizeof(mc) };
+    mc.style = CS_DROPSHADOW;
+    mc.lpfnWndProc = MenuProc;
+    mc.hInstance = inst;
+    mc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    mc.lpszClassName = L"BatteryTrayMenu";
+    RegisterClassExW(&mc);
     WNDCLASSEXW oc = { sizeof(oc) };
     oc.lpfnWndProc = OverlayProc;
     oc.hInstance = inst;
@@ -2103,8 +2358,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     g_overlay = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
                                 L"BatteryTrayOverlay", L"Battery overlay", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, inst, nullptr);
     SetLayeredWindowAttributes(g_overlay, 0, 238, LWA_ALPHA);
+    g_menu = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"BatteryTrayMenu", L"BatteryTray menu", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, inst, nullptr);
     int round = 2;
     DwmSetWindowAttribute(g_popup, 33, &round, sizeof(round));   // Windows 11 rounded corners
+    int roundSmall = 3;   // menus use the smaller Windows 11 rounding
+    DwmSetWindowAttribute(g_menu, 33, &roundSmall, sizeof(roundSmall));
 
     g_icon = MakeBatteryIcon(GetSystemMetrics(SM_CXSMICON), -1, false, LightTaskbar());
     AddTrayIcon();

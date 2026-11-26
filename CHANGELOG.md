@@ -4,6 +4,14 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.5.0] - 2026-11-26
+
+### Changed
+- The tray menu and the "Forget this device" menu are drawn like the panel instead of using the
+  Windows menu: dark, rounded hover highlights, an icon per item, the overlay shortcut shown on the
+  right and a toggle for Start with Windows that flips without closing the menu. Arrow keys, Enter
+  and Esc work as before.
+
 ## [1.4.1] - 2026-11-26
 
 ### Changed
@@ -90,6 +98,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Rename or hide devices with `names.txt`.
 - Low battery notifications, Start with Windows and diagnostics.
 
+[1.5.0]: https://github.com/MihirSheth25/BatteryTray/releases/tag/v1.5.0
 [1.4.1]: https://github.com/MihirSheth25/BatteryTray/releases/tag/v1.4.1
 [1.4.0]: https://github.com/MihirSheth25/BatteryTray/releases/tag/v1.4.0
 [1.3.0]: https://github.com/MihirSheth25/BatteryTray/releases/tag/v1.3.0
