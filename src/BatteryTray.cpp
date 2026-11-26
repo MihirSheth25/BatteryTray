@@ -31,7 +31,6 @@
 #include <devpropdef.h>
 #include <dwmapi.h>
 #include <psapi.h>
-#include <commctrl.h>
 extern "C" {
 #include <hidsdi.h>
 #include <hidpi.h>
@@ -822,7 +821,6 @@ static HICON MakeBatteryIcon(int size, int lowest, bool charging, bool light)
 #define WM_TRAY (WM_APP + 1)
 #define WM_RESULTS (WM_APP + 2)
 enum { ID_REFRESH = 101, ID_STARTUP, ID_RENAME, ID_DIAG, ID_SHORTCUT, ID_EXIT, ID_FORGET };
-enum { IDC_ENABLE = 201, IDC_HOTKEY };   // Save and Cancel use IDOK and IDCANCEL so Enter and Esc work
 static const int kOverlayHotkey = 1;
 static const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static const wchar_t* kAppName = L"BatteryTray";
@@ -1453,15 +1451,200 @@ static void ToggleOverlay()
 }
 
 // ================================================================== settings window (overlay shortcut)
-static HFONT g_uiFont;
-
-static void SetHotkeyField(HWND field)
+// Drawn the same way as the panel: dark, rounded, the same fonts, colors and close X.
+struct SettingsUi
 {
-    BYTE f = 0;
-    if (g_hkMods & MOD_SHIFT) f |= HOTKEYF_SHIFT;
-    if (g_hkMods & MOD_CONTROL) f |= HOTKEYF_CONTROL;
-    if (g_hkMods & MOD_ALT) f |= HOTKEYF_ALT;
-    SendMessageW(field, HKM_SETHOTKEY, MAKEWORD(g_hkVk, f), 0);
+    bool enabled = true;       // the toggle
+    UINT mods = 0, vk = 0;     // the shortcut being edited
+    bool capturing = false;    // the field is listening for keys
+    UINT liveMods = 0;         // modifiers held down while capturing
+    std::wstring message;      // hint or error under the field
+    bool error = false;
+    int hover = 0;             // which control the mouse is over
+};
+static SettingsUi g_su;
+enum { SU_NONE, SU_CLOSE, SU_TOGGLE, SU_FIELD, SU_SAVE, SU_CANCEL };
+
+static const wchar_t* kSuHint = L"Click the box, then press the keys you want.";
+
+static SIZE SettingsSize() { return { Px(360), Px(266) }; }
+
+static RECT SuRect(int which, int w)
+{
+    switch (which)
+    {
+    case SU_CLOSE: return CloseRect(w);
+    case SU_TOGGLE: return { w - Px(20) - Px(42), Px(104), w - Px(20), Px(104) + Px(24) };
+    case SU_FIELD: return { Px(20), Px(140), w - Px(20), Px(176) };
+    case SU_SAVE: return { w - Px(20) - Px(184), Px(214), w - Px(20) - Px(96), Px(246) };
+    case SU_CANCEL: return { w - Px(20) - Px(88), Px(214), w - Px(20), Px(246) };
+    }
+    return {};
+}
+
+static UINT HeldModifiers()
+{
+    UINT m = 0;
+    if (GetKeyState(VK_CONTROL) & 0x8000) m |= MOD_CONTROL;
+    if (GetKeyState(VK_MENU) & 0x8000) m |= MOD_ALT;
+    if (GetKeyState(VK_SHIFT) & 0x8000) m |= MOD_SHIFT;
+    return m;
+}
+
+static std::wstring Spaced(std::wstring s)   // "Ctrl+Alt+V" -> "Ctrl + Alt + V"
+{
+    std::wstring o;
+    for (size_t i = 0; i < s.size(); i++)
+    {
+        if (s[i] == L'+' && i + 1 < s.size()) o += L" + ";
+        else o += s[i];
+    }
+    return o;
+}
+
+static void SuSetMessage(const std::wstring& m, bool error) { g_su.message = m; g_su.error = error; }
+
+static void PaintSettings(HDC target, int w, int h)
+{
+    const COLORREF fg = RGB(240, 240, 240), dim = RGB(160, 160, 160), faint = RGB(110, 110, 110);
+    const RGBA bg = { 32, 32, 32, 255 };
+
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HDC mem = CreateCompatibleDC(target);
+    HBITMAP bmp = CreateDIBSection(target, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+    Canvas c{ w, h, (DWORD*)bits };
+    for (int i = 0; i < w * h; i++) c.px[i] = 0xFF000000 | (bg.r << 16) | (bg.g << 8) | bg.b;
+
+    auto box = [&](RECT r, float rad, RGBA col) {
+        float x = (float)r.left, y = (float)r.top, bw = (float)(r.right - r.left), bh = (float)(r.bottom - r.top);
+        FillAA(c, x, y, x + bw, y + bh, col, [&](float px, float py) { return SdRoundRect(px, py, x, y, bw, bh, rad) <= 0; });
+    };
+    auto ring = [&](RECT r, float rad, float t, RGBA col) {
+        float x = (float)r.left, y = (float)r.top, bw = (float)(r.right - r.left), bh = (float)(r.bottom - r.top);
+        FillAA(c, x - 1, y - 1, x + bw + 1, y + bh + 1, col, [&](float px, float py) {
+            float d = SdRoundRect(px, py, x, y, bw, bh, rad);
+            return d <= 0 && d > -t;
+        });
+    };
+
+    // ---- shapes first (text goes on top)
+    RECT field = SuRect(SU_FIELD, w), save = SuRect(SU_SAVE, w), cancel = SuRect(SU_CANCEL, w), tog = SuRect(SU_TOGGLE, w);
+    box(field, (float)Px(8), g_su.enabled ? RGBA{ 44, 44, 44, 255 } : RGBA{ 38, 38, 38, 255 });
+    if (g_su.capturing) ring(field, (float)Px(8), std::max(1.5f, 1.5f * g_s), RGBA{ 48, 209, 88, 255 });
+    else if (g_su.hover == SU_FIELD && g_su.enabled) ring(field, (float)Px(8), std::max(1.f, g_s), RGBA{ 90, 90, 90, 255 });
+
+    box(save, (float)Px(8), g_su.hover == SU_SAVE ? RGBA{ 255, 255, 255, 255 } : RGBA{ 235, 235, 235, 255 });
+    box(cancel, (float)Px(8), g_su.hover == SU_CANCEL ? RGBA{ 72, 72, 72, 255 } : RGBA{ 56, 56, 56, 255 });
+
+    // iOS style toggle
+    {
+        float x = (float)tog.left, y = (float)tog.top, tw = (float)(tog.right - tog.left), th = (float)(tog.bottom - tog.top);
+        box(tog, th / 2, g_su.enabled ? LevelColor(100) : RGBA{ 72, 72, 72, 255 });
+        float r = th / 2 - Px(2.5f), cx = g_su.enabled ? x + tw - th / 2 : x + th / 2, cy = y + th / 2;
+        FillAA(c, cx - r - 1, cy - r - 1, cx + r + 1, cy + r + 1, RGBA{ 255, 255, 255, 255 },
+               [&](float px, float py) { return (px - cx) * (px - cx) + (py - cy) * (py - cy) <= r * r; });
+    }
+
+    // close X, same as the panel
+    {
+        RECT cr = CloseRect(w);
+        float ccx = (cr.left + cr.right) / 2.f, ccy = (cr.top + cr.bottom) / 2.f, arm = (float)Px(4.5f), t = std::max(1.4f, 1.6f * g_s) / 2.f;
+        RGBA xc = g_su.hover == SU_CLOSE ? RGBA{ 255, 255, 255, 255 } : RGBA{ 160, 160, 160, 255 };
+        Pt a1 = { ccx - arm, ccy - arm }, b1 = { ccx + arm, ccy + arm }, a2 = { ccx - arm, ccy + arm }, b2 = { ccx + arm, ccy - arm };
+        FillAA(c, ccx - arm - 2, ccy - arm - 2, ccx + arm + 2, ccy + arm + 2, xc, [&](float px, float py) {
+            return SegDist(px, py, a1, b1) <= t || SegDist(px, py, a2, b2) <= t;
+        });
+    }
+    GdiFlush();
+
+    // ---- text
+    SetBkMode(mem, TRANSPARENT);
+    SelectObject(mem, g_fTitle);
+    SetTextColor(mem, fg);
+    TextOutW(mem, Px(20), Px(16), L"Overlay shortcut", 16);
+
+    SelectObject(mem, g_fName);
+    SetTextColor(mem, dim);
+    RECT desc = { Px(20), Px(52), w - Px(20), Px(92) };
+    const wchar_t* d = L"Show your battery levels on screen for 5 seconds, even over a game.";
+    DrawTextW(mem, d, (int)wcslen(d), &desc, DT_WORDBREAK | DT_NOPREFIX);
+
+    SetTextColor(mem, fg);
+    RECT lbl = { Px(20), tog.top, tog.left - Px(8), tog.bottom };
+    DrawTextW(mem, L"Keyboard shortcut", -1, &lbl, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+
+    std::wstring shown;
+    COLORREF shownColor = g_su.enabled ? fg : faint;
+    if (g_su.capturing)
+    {
+        if (g_su.liveMods)
+        {
+            for (const wchar_t* part : { (g_su.liveMods & MOD_CONTROL) ? L"Ctrl + " : L"", (g_su.liveMods & MOD_ALT) ? L"Alt + " : L"",
+                                         (g_su.liveMods & MOD_SHIFT) ? L"Shift + " : L"" })
+                shown += part;
+            shown += L"...";
+        }
+        else { shown = L"Press the keys you want..."; shownColor = dim; }
+    }
+    else shown = g_su.vk ? Spaced(ShortcutText(g_su.mods, g_su.vk)) : L"Not set";
+    SelectObject(mem, g_fPct);
+    SetTextColor(mem, shownColor);
+    RECT fr = { field.left + Px(14), field.top, field.right - Px(14), field.bottom };
+    DrawTextW(mem, shown.c_str(), (int)shown.size(), &fr, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+    SelectObject(mem, g_fSmall);
+    SetTextColor(mem, g_su.error ? RGB(255, 105, 97) : (g_su.enabled ? dim : faint));
+    RECT mr = { Px(20), Px(182), w - Px(20), Px(204) };
+    const std::wstring& msg = g_su.message.empty() ? std::wstring(kSuHint) : g_su.message;
+    DrawTextW(mem, msg.c_str(), (int)msg.size(), &mr, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+    SelectObject(mem, g_fName);
+    SetTextColor(mem, RGB(20, 20, 20));
+    DrawTextW(mem, L"Save", -1, &save, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+    SetTextColor(mem, fg);
+    DrawTextW(mem, L"Cancel", -1, &cancel, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+
+    BitBlt(target, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+static void SuSave(HWND hwnd)
+{
+    if (g_su.enabled && (!g_su.vk || !g_su.mods)) { SuSetMessage(L"Pick a shortcut that includes Ctrl, Alt or Shift.", true); InvalidateRect(hwnd, nullptr, FALSE); return; }
+    bool oldEnabled = g_hkEnabled;
+    UINT oldMods = g_hkMods, oldVk = g_hkVk;
+    g_hkEnabled = g_su.enabled;
+    if (g_su.enabled) { g_hkMods = g_su.mods; g_hkVk = g_su.vk; }
+    if (!RegisterOverlayHotkey())
+    {
+        SuSetMessage(L"Another app already uses " + ShortcutText(g_hkMods, g_hkVk) + L". Pick a different one.", true);
+        g_hkEnabled = oldEnabled; g_hkMods = oldMods; g_hkVk = oldVk;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
+    SaveSettings();
+    DestroyWindow(hwnd);
+}
+
+static int SuHit(HWND hwnd, POINT p)
+{
+    RECT rc; GetClientRect(hwnd, &rc);
+    for (int which : { SU_CLOSE, SU_TOGGLE, SU_FIELD, SU_SAVE, SU_CANCEL })
+    {
+        RECT r = SuRect(which, rc.right);
+        if (which == SU_TOGGLE) r.left = Px(20);   // the label toggles too
+        if (PtInRect(&r, p)) return which;
+    }
+    return SU_NONE;
 }
 
 static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -1469,65 +1652,112 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg)
     {
     case WM_CREATE:
-    {
-        auto add = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id) {
-            HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, Px(x), Px(y), Px(w), Px(h), hwnd, (HMENU)(INT_PTR)id, g_inst, nullptr);
-            SendMessageW(c, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
-            return c;
-        };
-        add(L"STATIC", L"Show your battery levels on screen for 5 seconds, even over a game.", 0, 16, 12, 330, 36, 0);
-        HWND en = add(L"BUTTON", L"Use a keyboard shortcut", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 54, 300, 22, IDC_ENABLE);
-        SendMessageW(en, BM_SETCHECK, g_hkEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
-        add(L"STATIC", L"Shortcut:", 0, 16, 92, 70, 20, 0);
-        HWND hk = add(HOTKEY_CLASSW, L"", WS_BORDER | WS_TABSTOP, 90, 89, 200, 24, IDC_HOTKEY);
-        SendMessageW(hk, HKM_SETRULES, HKCOMB_NONE | HKCOMB_S, MAKELPARAM(HOTKEYF_CONTROL | HOTKEYF_ALT, 0));   // a modifier is required
-        SetHotkeyField(hk);
-        EnableWindow(hk, g_hkEnabled);
-        add(L"STATIC", L"Click the box, then press the keys you want.", 0, 90, 118, 260, 20, 0);
-        add(L"BUTTON", L"Save", BS_DEFPUSHBUTTON | WS_TABSTOP, 172, 152, 84, 28, IDOK);
-        add(L"BUTTON", L"Cancel", WS_TABSTOP, 262, 152, 84, 28, IDCANCEL);
         UnregisterHotKey(g_host, kOverlayHotkey);   // so pressing the current shortcut here does not open the overlay
         return 0;
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc; GetClientRect(hwnd, &rc);
+        PaintSettings(dc, rc.right, rc.bottom);
+        EndPaint(hwnd, &ps);
+        return 0;
     }
-    case WM_COMMAND:
-        switch (LOWORD(wp))
+    case WM_ERASEBKGND: return 1;
+    case WM_NCHITTEST:
+    {
+        // drag the window by its header
+        POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ScreenToClient(hwnd, &p);
+        RECT rc; GetClientRect(hwnd, &rc);
+        RECT cr = CloseRect(rc.right);
+        if (p.y < Px(46) && !PtInRect(&cr, p)) return HTCAPTION;
+        return HTCLIENT;
+    }
+    case WM_MOUSEMOVE:
+    {
+        POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        int h = SuHit(hwnd, p);
+        if ((h == SU_FIELD) && !g_su.enabled) h = SU_NONE;
+        if (h != g_su.hover) { g_su.hover = h; InvalidateRect(hwnd, nullptr, FALSE); }
+        TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE, hwnd, 0 };
+        TrackMouseEvent(&t);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (g_su.hover) { g_su.hover = SU_NONE; InvalidateRect(hwnd, nullptr, FALSE); }
+        return 0;
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCLIENT)
         {
-        case IDC_ENABLE:
-            EnableWindow(GetDlgItem(hwnd, IDC_HOTKEY), SendDlgItemMessageW(hwnd, IDC_ENABLE, BM_GETCHECK, 0, 0) == BST_CHECKED);
-            return 0;
-        case IDOK:
-        {
-            bool enabled = SendDlgItemMessageW(hwnd, IDC_ENABLE, BM_GETCHECK, 0, 0) == BST_CHECKED;
-            WORD hk = (WORD)SendDlgItemMessageW(hwnd, IDC_HOTKEY, HKM_GETHOTKEY, 0, 0);
-            UINT vk = LOBYTE(hk), f = HIBYTE(hk), mods = 0;
-            if (f & HOTKEYF_SHIFT) mods |= MOD_SHIFT;
-            if (f & HOTKEYF_CONTROL) mods |= MOD_CONTROL;
-            if (f & HOTKEYF_ALT) mods |= MOD_ALT;
-            if (enabled && (!vk || !mods))
-            {
-                MessageBoxW(hwnd, L"Press a shortcut that includes Ctrl, Alt or Shift.", L"BatteryTray", MB_ICONINFORMATION);
-                return 0;
-            }
-            bool oldEnabled = g_hkEnabled;
-            UINT oldMods = g_hkMods, oldVk = g_hkVk;
-            g_hkEnabled = enabled;
-            if (enabled) { g_hkMods = mods; g_hkVk = vk; }
-            if (!RegisterOverlayHotkey())
-            {
-                std::wstring m = L"Another app already uses " + ShortcutText(g_hkMods, g_hkVk) + L". Pick a different shortcut.";
-                g_hkEnabled = oldEnabled; g_hkMods = oldMods; g_hkVk = oldVk;
-                MessageBoxW(hwnd, m.c_str(), L"BatteryTray", MB_ICONWARNING);
-                return 0;
-            }
-            SaveSettings();
-            DestroyWindow(hwnd);
-            return 0;
-        }
-        case IDCANCEL:
-            DestroyWindow(hwnd);
-            return 0;
+            SetCursor(LoadCursorW(nullptr, g_su.hover != SU_NONE ? IDC_HAND : IDC_ARROW));
+            return TRUE;
         }
         break;
+    case WM_LBUTTONUP:
+    {
+        POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        int h = SuHit(hwnd, p);
+        bool wasCapturing = g_su.capturing;
+        g_su.capturing = false;
+        g_su.liveMods = 0;
+        switch (h)
+        {
+        case SU_CLOSE: case SU_CANCEL: DestroyWindow(hwnd); return 0;
+        case SU_SAVE: SuSave(hwnd); return 0;
+        case SU_TOGGLE:
+            g_su.enabled = !g_su.enabled;
+            SuSetMessage(L"", false);
+            break;
+        case SU_FIELD:
+            if (g_su.enabled && !wasCapturing) { g_su.capturing = true; SuSetMessage(L"Press Esc to stop without changing it.", false); }
+            else SuSetMessage(L"", false);
+            break;
+        default:
+            if (wasCapturing) SuSetMessage(L"", false);
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN:
+    {
+        UINT vk = (UINT)wp;
+        if (!g_su.capturing)
+        {
+            if (vk == VK_ESCAPE) { DestroyWindow(hwnd); return 0; }
+            if (vk == VK_RETURN) { SuSave(hwnd); return 0; }
+            break;   // Alt+F4 and friends keep working
+        }
+        if (vk == VK_ESCAPE && !HeldModifiers()) { g_su.capturing = false; g_su.liveMods = 0; SuSetMessage(L"", false); InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+        bool modifierKey = vk == VK_CONTROL || vk == VK_MENU || vk == VK_SHIFT || vk == VK_LWIN || vk == VK_RWIN ||
+                           vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_LMENU || vk == VK_RMENU || vk == VK_LSHIFT || vk == VK_RSHIFT;
+        g_su.liveMods = HeldModifiers();
+        if (!modifierKey)
+        {
+            if (!g_su.liveMods) SuSetMessage(L"Include Ctrl, Alt or Shift, for example Ctrl+Alt+" + ShortcutText(0, vk) + L".", true);
+            else
+            {
+                g_su.mods = g_su.liveMods;
+                g_su.vk = vk;
+                g_su.capturing = false;
+                g_su.liveMods = 0;
+                SuSetMessage(L"", false);
+            }
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;   // never let Alt open the system menu while recording
+    }
+    case WM_KEYUP:
+    case WM_SYSKEYUP:
+        if (g_su.capturing) { g_su.liveMods = HeldModifiers(); InvalidateRect(hwnd, nullptr, FALSE); return 0; }
+        break;
+    case WM_SYSCHAR:
+        if (g_su.capturing) return 0;   // no beep while recording Alt shortcuts
+        break;
+    case WM_ACTIVATE:
+        if (LOWORD(wp) == WA_INACTIVE && g_su.capturing) { g_su.capturing = false; g_su.liveMods = 0; SuSetMessage(L"", false); InvalidateRect(hwnd, nullptr, FALSE); }
+        return 0;
     case WM_CLOSE:
         DestroyWindow(hwnd);
         return 0;
@@ -1543,22 +1773,20 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 static void OpenSettings()
 {
     if (g_settings) { SetForegroundWindow(g_settings); return; }
-    if (!g_uiFont)
-    {
-        NONCLIENTMETRICSW ncm = { sizeof(ncm) };
-        SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
-        g_uiFont = CreateFontIndirectW(&ncm.lfMessageFont);
-    }
-    RECT rc = { 0, 0, Px(362), Px(196) };
-    DWORD style = WS_CAPTION | WS_SYSMENU | WS_POPUP;
-    AdjustWindowRectEx(&rc, style, FALSE, WS_EX_DLGMODALFRAME);
-    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    g_su = SettingsUi();
+    g_su.enabled = g_hkEnabled;
+    g_su.mods = g_hkMods;
+    g_su.vk = g_hkVk;
+    SIZE sz = SettingsSize();
     MONITORINFO mi = { sizeof(mi) };
     POINT cur; GetCursorPos(&cur);
     GetMonitorInfoW(MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST), &mi);
-    int x = (mi.rcWork.left + mi.rcWork.right - w) / 2, y = (mi.rcWork.top + mi.rcWork.bottom - h) / 2;
-    g_settings = CreateWindowExW(WS_EX_DLGMODALFRAME, L"BatteryTraySettings", L"BatteryTray overlay shortcut", style,
-                                 x, y, w, h, nullptr, nullptr, g_inst, nullptr);
+    int x = (mi.rcWork.left + mi.rcWork.right - sz.cx) / 2, y = (mi.rcWork.top + mi.rcWork.bottom - sz.cy) / 2;
+    // its own taskbar button, so it never gets lost behind other windows
+    g_settings = CreateWindowExW(WS_EX_APPWINDOW, L"BatteryTraySettings", L"BatteryTray overlay shortcut", WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX,
+                                 x, y, sz.cx, sz.cy, nullptr, nullptr, g_inst, nullptr);
+    int round = 2;
+    DwmSetWindowAttribute(g_settings, 33, &round, sizeof(round));
     ShowWindow(g_settings, SW_SHOW);
     SetForegroundWindow(g_settings);
 }
@@ -1781,9 +2009,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     if (auto f = (SetInfo)(void*)GetProcAddress(GetModuleHandleW(L"kernel32"), "SetProcessInformation")) f(GetCurrentProcess(), 4, &pt, sizeof(pt));
     SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
 
-    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_HOTKEY_CLASS | ICC_STANDARD_CLASSES };
-    InitCommonControlsEx(&icc);
-
     HDC dc = GetDC(nullptr);
     g_s = GetDeviceCaps(dc, LOGPIXELSX) / 96.f;
     ReleaseDC(nullptr, dc);
@@ -1815,10 +2040,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     oc.lpszClassName = L"BatteryTrayOverlay";
     RegisterClassExW(&oc);
     WNDCLASSEXW sc = { sizeof(sc) };
+    sc.style = CS_DROPSHADOW;
     sc.lpfnWndProc = SettingsProc;
     sc.hInstance = inst;
     sc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    sc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     sc.hIcon = appIcon;
     sc.hIconSm = appIcon;
     sc.lpszClassName = L"BatteryTraySettings";
@@ -1845,7 +2070,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0)
     {
-        if (g_settings && IsDialogMessageW(g_settings, &m)) continue;   // Tab, Enter and Esc in the settings window
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }

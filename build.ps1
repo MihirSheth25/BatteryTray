@@ -12,7 +12,7 @@ foreach ($tool in 'g++', 'windres') {
 & windres -I res res\app.rc -O coff -o app.res.o
 if ($LASTEXITCODE -ne 0) { throw 'Resource build failed' }
 
-$libs = '-lsetupapi', '-lhid', '-lcfgmgr32', '-ldwmapi', '-lpsapi', '-lshell32', '-lgdi32', '-luser32', '-ladvapi32', '-lole32', '-lcomctl32'
+$libs = '-lsetupapi', '-lhid', '-lcfgmgr32', '-ldwmapi', '-lpsapi', '-lshell32', '-lgdi32', '-luser32', '-ladvapi32', '-lole32'
 & g++ -O2 -s -static -municode -mwindows -std=c++17 -Wall src\BatteryTray.cpp app.res.o -o BatteryTray.exe @libs
 if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
 Remove-Item app.res.o

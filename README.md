@@ -69,8 +69,9 @@ To keep the icon visible on the taskbar instead of under the `^` arrow:
 
 ### Overlay shortcut
 
-**Overlay shortcut...** in the tray menu opens a small window where the shortcut can be changed
-(it needs Ctrl, Alt or Shift) or turned off. If another app already uses the shortcut you pick,
+**Overlay shortcut...** in the tray menu opens a small window, styled like the panel, where the
+shortcut can be turned off with a toggle or changed by clicking the field and pressing the new keys
+(it needs Ctrl, Alt or Shift). If another app already uses the shortcut you pick,
 BatteryTray says so and keeps the old one. The overlay shows up over borderless and windowed games;
 games running in exclusive fullscreen draw over everything, including it.
 
