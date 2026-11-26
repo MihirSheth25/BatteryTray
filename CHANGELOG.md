@@ -4,6 +4,14 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-11-26
+
+### Fixed
+- BatteryTray no longer switches Bluetooth DualSense controllers into full report mode.
+  Games that use basic controller input stopped seeing a controller once it was switched.
+  The level is now read while Steam has the controller in full mode, and the last known level
+  stays on screen otherwise.
+
 ## [1.1.0] - 2026-11-25
 
 ### Changed
@@ -58,5 +66,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Rename or hide devices with `names.txt`.
 - Low battery notifications, Start with Windows and diagnostics.
 
+[1.2.0]: https://github.com/MihirSheth25/BatteryTray/releases/tag/v1.2.0
 [1.1.0]: https://github.com/MihirSheth25/BatteryTray/releases/tag/v1.1.0
 [1.0.0]: https://github.com/MihirSheth25/BatteryTray/releases/tag/v1.0.0

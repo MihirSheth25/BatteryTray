@@ -87,7 +87,7 @@ A background thread checks the devices and posts the results to the UI thread.
 
 | Source | Interval | Notes |
 | --- | --- | --- |
-| DualSense | 1 minute | Over Bluetooth the controller starts in a basic mode without battery data. BatteryTray reads feature report `0x05` once to enable full reports, which is what Steam and DS4Windows do on every connection. |
+| DualSense | 1 minute | Over USB the level is always available. Over Bluetooth it is only in the full reports that Steam turns on, so BatteryTray reads it while Steam is running and otherwise keeps the last level it saw. BatteryTray never changes the controller's mode, because games that use basic controller input stop seeing a controller in full mode. |
 | Razer, YUNZII | 2 minutes | Sleeping devices keep their last known level and get a moon badge. The receivers answer for sleeping devices, so checking never wakes them. |
 | Windows Bluetooth value | 5 minutes | Scans every device on the PC, so it runs least often. |
 

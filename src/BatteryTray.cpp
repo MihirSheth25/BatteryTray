@@ -54,6 +54,7 @@ struct Reading
     std::wstring key, name;
     int pct = -1;
     bool charging = false, stale = false;
+    bool keepLast = false;          // device is there but could not be read: keep the last known value
     Kind kind = KOther;
     ULONGLONG seen = 0, ttl = 0;   // GetTickCount64 based
 };
@@ -515,35 +516,28 @@ static bool IsDualSense(const HidInfo& i)
 }
 
 // Returns the controller's status byte (low nibble = level, high nibble = charge state), or -1.
+// Never changes the controller's mode: over Bluetooth the battery is only in the full reports that
+// Steam turns on. In the basic mode games rely on, there is no battery data, so it returns -1.
 static int DualSenseStatus(const HidInfo& info, std::wstring& how)
 {
-    HANDLE h = CreateFileW(info.path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+    HANDLE h = CreateFileW(info.path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
     if (h == INVALID_HANDLE_VALUE) { how = L"could not open (another app may have it exclusively)"; return -1; }
     HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::vector<BYTE> buf(info.inLen);
-    bool askedForFull = false;
     int result = -1;
-    how = L"no battery report seen";
-    for (int i = 0; i < 12 && result < 0; i++)
+    how = L"no report seen";
+    for (int i = 0; i < 6 && result < 0; i++)
     {
         OVERLAPPED ov = {};
         ov.hEvent = ev;
         ResetEvent(ev);
         DWORD n = 0;
         if (!ReadFile(h, buf.data(), (DWORD)buf.size(), nullptr, &ov) && GetLastError() != ERROR_IO_PENDING) break;
-        if (WaitForSingleObject(ev, 400) == WAIT_OBJECT_0) GetOverlappedResult(h, &ov, &n, FALSE);
+        if (WaitForSingleObject(ev, 300) == WAIT_OBJECT_0) GetOverlappedResult(h, &ov, &n, FALSE);
         else { CancelIoEx(h, &ov); GetOverlappedResult(h, &ov, &n, TRUE); n = 0; }
         if (n > 0 && buf[0] == 0x01 && info.inLen == 64) { how = L"usb"; result = buf[53]; break; }
         if (n > 0 && buf[0] == 0x31 && info.inLen >= 78) { how = L"bluetooth"; result = buf[54]; break; }
-        if (!askedForFull && info.featLen > 0)
-        {
-            // Over Bluetooth the controller starts in a basic mode without battery data.
-            // Reading feature report 0x05 switches it to full reports, like Steam and DS4Windows do.
-            askedForFull = true;
-            std::vector<BYTE> f(info.featLen);
-            f[0] = 0x05;
-            HidD_GetFeature(h, f.data(), info.featLen);
-        }
+        if (n > 0 && buf[0] == 0x01) { how = L"bluetooth basic mode (no battery data until Steam enables full reports)"; break; }
     }
     CloseHandle(ev);
     CloseHandle(h);
@@ -565,16 +559,16 @@ static void DualSenseRead(const std::vector<HidInfo>& all, std::vector<Reading>&
             *diag += line;
             continue;
         }
-        if (status < 0) continue;
-        int level = status & 0x0F, state = (status >> 4) & 0x0F;
         Reading r;
-        if (state == 0x0 || state == 0x1) { r.pct = std::min(level * 10 + 5, 100); r.charging = state == 0x1; }
-        else if (state == 0x2) r.pct = 100;
-        else continue;
         r.key = L"ds:" + Lower(info.path);
         r.name = info.pid == 0x0DF2 ? L"DualSense Edge" : L"DualSense";
         r.kind = KController;
         r.ttl = 3 * 60 * 1000;
+        if (status < 0) { r.keepLast = true; out.push_back(r); continue; }   // connected, level not available right now
+        int level = status & 0x0F, state = (status >> 4) & 0x0F;
+        if (state == 0x0 || state == 0x1) { r.pct = std::min(level * 10 + 5, 100); r.charging = state == 0x1; }
+        else if (state == 0x2) r.pct = 100;
+        else { r.keepLast = true; }
         out.push_back(r);
     }
 }
@@ -966,7 +960,7 @@ static void PaintPopup(HDC target, int w, int h)
 
         std::wstring pct = r.pct < 0 ? L"--" : std::to_wstring(r.pct) + L"%";
         SelectObject(mem, g_fPct);
-        SetTextColor(mem, r.stale ? dim : fg);
+        SetTextColor(mem, r.stale || r.pct < 0 ? dim : fg);
         SIZE psz; GetTextExtentPoint32W(mem, pct.c_str(), (int)pct.size(), &psz);
         TextOutW(mem, right - psz.cx, (int)y + Px(7), pct.c_str(), (int)pct.size());
 
@@ -1191,6 +1185,13 @@ static void Apply(std::vector<Reading>& fresh, bool btPolled)
         r.seen = now;
         if (r.key.rfind(L"bt:", 0) == 0) seenBt.insert(r.key);
         auto it = g_cache.find(r.key);
+        if (r.keepLast)
+        {
+            // still connected but unreadable: keep showing the last level we got, or "--" if none yet
+            if (it != g_cache.end()) it->second.seen = now;
+            else { r.pct = -1; g_cache[r.key] = r; }
+            continue;
+        }
         if (r.stale && it != g_cache.end() && it->second.pct >= 0) { it->second.stale = true; continue; }   // keep last known number
         g_cache[r.key] = r;
     }
