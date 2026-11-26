@@ -31,6 +31,7 @@
 #include <devpropdef.h>
 #include <dwmapi.h>
 #include <psapi.h>
+#include <commctrl.h>
 extern "C" {
 #include <hidsdi.h>
 #include <hidpi.h>
@@ -55,6 +56,7 @@ struct Reading
     int pct = -1;
     bool charging = false, stale = false;
     bool keepLast = false;          // device is there but could not be read: keep the last known value
+    FILETIME seenFt = {};           // wall clock time of the last reading
     Kind kind = KOther;
     ULONGLONG seen = 0, ttl = 0;   // GetTickCount64 based
 };
@@ -573,6 +575,56 @@ static void DualSenseRead(const std::vector<HidInfo>& all, std::vector<Reading>&
     }
 }
 
+// ================================================================== source 5: Razer BlackShark V2 Pro headset
+// Its receiver (1532:0528) does not use the 90 byte Razer packet. Instead a "get battery" request goes out as
+// feature report FF on the vendor collection FF00:0001, the receiver asks the headset, and the answer can be
+// read back as feature report FF about 100 ms later. Read only: no settings are written.
+static const BYTE kHsAsk[9] = { 0xFF, 0x0A, 0x00, 0xFD, 0x04, 0x12, 0xF1, 0x02, 0x05 };
+static const BYTE kHsAnswer[9] = { 0xFF, 0x0F, 0x05, 0xFE, 0x12, 0x04, 0x1F, 0x08, 0x05 };   // a fresh answer starts with this
+
+static bool IsBlackSharkReceiver(const HidInfo& i)
+{
+    return i.vid == kRazerVid && i.pid == 0x0528 && i.page == 0xFF00 && i.usage == 0x0001 && i.featLen == 64;
+}
+
+static void HeadsetRead(const std::vector<HidInfo>& all, std::vector<Reading>& out, std::wstring* diag)
+{
+    for (const HidInfo& info : all)
+    {
+        if (!IsBlackSharkReceiver(info)) continue;
+        HANDLE h = OpenHid(info.path);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        BYTE ask[64] = {}, answer[64] = {};
+        memcpy(ask, kHsAsk, sizeof(kHsAsk));
+        bool fresh = false;
+        if (HidD_SetFeature(h, ask, sizeof(ask)))
+        {
+            for (int i = 0; i < 6 && !fresh; i++)
+            {
+                Sleep(100);   // the receiver needs a moment to hear back from the headset
+                memset(answer, 0, sizeof(answer));
+                answer[0] = 0xFF;
+                fresh = HidD_GetFeature(h, answer, sizeof(answer)) && memcmp(answer, kHsAnswer, sizeof(kHsAnswer)) == 0;
+            }
+        }
+        CloseHandle(h);
+        if (diag) { *diag += L"0528 headset: " + std::wstring(fresh ? L"answer " : L"no fresh answer ") + Hex(answer, sizeof(answer), 16) + L"\r\n"; continue; }
+        int millivolts = (answer[12] << 8) | answer[13];
+        if (!fresh || millivolts == 0) continue;   // headset off: it moves to "Not connected"
+        BYTE power = answer[11], level = answer[14];
+        Reading r;
+        r.key = L"razer-headset:0528";
+        r.name = L"BlackShark V2 Pro";
+        r.kind = KHeadset;
+        r.ttl = 3 * 60 * 1000;
+        if (power == 0x09) { r.charging = true; r.keepLast = true; }   // its level jumps around on the charger: keep the last one
+        else if (power == 0x06) r.pct = 100;                          // charged, cable still in
+        else if (level <= 100) r.pct = level;
+        else r.keepLast = true;
+        out.push_back(r);
+    }
+}
+
 static bool WantedVendor(USHORT v) { return v == kRazerVid || v == 0x054C || IsYunziiVendor(v); }
 
 // ================================================================== diagnostics (%APPDATA%\BatteryTray\diag.txt)
@@ -601,6 +653,8 @@ static DWORD WINAPI DiagnosticsThread(LPVOID)
     RazerRead(all, dummy, &s);
     s += L"\r\n== YUNZII receiver probes\r\n";
     YunziiRead(all, dummy, &s);
+    s += L"\r\n== Razer headset probes\r\n";
+    HeadsetRead(all, dummy, &s);
     s += L"\r\n== DualSense probes\r\n";
     DualSenseRead(all, dummy, &s);
     WriteFileUtf8(ConfigFolder() + L"\\diag.txt", s, false);
@@ -767,30 +821,52 @@ static HICON MakeBatteryIcon(int size, int lowest, bool charging, bool light)
 // ================================================================== app state
 #define WM_TRAY (WM_APP + 1)
 #define WM_RESULTS (WM_APP + 2)
-enum { ID_REFRESH = 101, ID_STARTUP, ID_RENAME, ID_DIAG, ID_EXIT };
+enum { ID_REFRESH = 101, ID_STARTUP, ID_RENAME, ID_DIAG, ID_SHORTCUT, ID_EXIT, ID_FORGET };
+enum { IDC_ENABLE = 201, IDC_HOTKEY };   // Save and Cancel use IDOK and IDCANCEL so Enter and Esc work
+static const int kOverlayHotkey = 1;
 static const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static const wchar_t* kAppName = L"BatteryTray";
 
+struct Known   // every device ever seen, kept in %APPDATA%\BatteryTray\devices.tsv
+{
+    std::wstring key, name;
+    Kind kind = KOther;
+    int pct = -1;
+    FILETIME when = {};
+};
+
+struct RowHit { RECT rc; std::wstring key; };
+
 static HINSTANCE g_inst;
-static HWND g_host, g_popup;
+static HWND g_host, g_popup, g_overlay, g_settings;
 static UINT g_taskbarCreated;
 static NOTIFYICONDATAW g_nid;
 static HICON g_icon;
 static std::wstring g_iconState;
-static std::map<std::wstring, Reading> g_cache;
-static std::set<std::wstring> g_warned;
-static std::vector<Reading> g_shown;   // what the panel draws
+static std::map<std::wstring, Reading> g_cache;   // connected devices
+static std::map<std::wstring, Known> g_known;
+static std::set<std::wstring> g_warned;           // devices already warned about a low battery
+static bool g_knownDirty = false;
+static bool g_haveResults = false;
+static std::vector<Reading> g_on, g_off;          // what the panel draws
+static std::vector<RowHit> g_offHits;
 static ULONGLONG g_lastHidden = 0;
 static bool g_closeHover = false;
 static float g_s = 1.f;
-static HFONT g_fTitle, g_fName, g_fPct, g_fGlyph;
+static HFONT g_fTitle, g_fName, g_fSmall, g_fPct, g_fGlyph;
 static HANDLE g_wake;
 static std::atomic<bool> g_quit(false);
 static std::atomic<int> g_tick(0);
 
-static int Px(float v) { return (int)std::lround(v * g_s); }
+// overlay shortcut settings
+static bool g_hkEnabled = true;
+static UINT g_hkMods = MOD_CONTROL | MOD_ALT;
+static UINT g_hkVk = 'V';
 
+static int Px(float v) { return (int)std::lround(v * g_s); }
 static void TrimMemory() { EmptyWorkingSet(GetCurrentProcess()); }
+static ULONGLONG FtToU64(FILETIME f) { return ((ULONGLONG)f.dwHighDateTime << 32) | f.dwLowDateTime; }
+static FILETIME NowFt() { FILETIME f; GetSystemTimeAsFileTime(&f); return f; }
 
 // ================================================================== worker thread
 static DWORD WINAPI Worker(LPVOID)
@@ -806,13 +882,14 @@ static DWORD WINAPI Worker(LPVOID)
         if (tick % 2 == 0)
         {
             RazerRead(hids, *fresh, nullptr);
+            HeadsetRead(hids, *fresh, nullptr);
             YunziiRead(hids, *fresh, nullptr);
         }
         if (GetEnvironmentVariableW(L"BATTERYTRAY_DEMO", nullptr, 0))   // sample devices for testing the look
         {
             struct { const wchar_t* k; const wchar_t* n; int p; bool c, st; Kind kind; } demo[] = {
                 { L"d1", L"DeathAdder V4 Pro", 79, false, false, KMouse }, { L"d2", L"YUNZII keyboard", 70, false, true, KKeyboard },
-                { L"d3", L"DualSense", 5, true, false, KController }, { L"d4", L"DualSense", 75, false, false, KController } };
+                { L"d3", L"DualSense", 5, true, false, KController }, { L"d5", L"BlackShark V2 Pro", 60, false, false, KHeadset } };
             for (auto& d : demo) { Reading r; r.key = d.k; r.name = d.n; r.pct = d.p; r.charging = d.c; r.stale = d.st; r.kind = d.kind; r.ttl = 600000; fresh->push_back(r); }
         }
         if (!PostMessageW(g_host, WM_RESULTS, btPolled, (LPARAM)fresh)) delete fresh;
@@ -842,44 +919,148 @@ static void ToggleStartup()
     RegCloseKey(k);
 }
 
-// ================================================================== list for display
-static std::vector<Reading> Sorted()
+// ================================================================== known devices (last-seen list)
+static std::wstring KnownFile() { return ConfigFolder() + L"\\devices.tsv"; }
+static const ULONGLONG kForgetAfter = 30ULL * 24 * 3600 * 10000000ULL;   // 30 days in FILETIME units
+
+static void LoadKnown()
 {
-    std::vector<Reading> raw;
-    for (auto& kv : g_cache) raw.push_back(kv.second);   // map is already sorted by key
-    std::map<std::wstring, int> counts, idx;
-    for (auto& r : raw) counts[r.name]++;
-    std::vector<Reading> list;
-    for (auto& r : raw)
+    HANDLE h = CreateFileW(KnownFile().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::string data;
+    char buf[4096];
+    DWORD n;
+    while (ReadFile(h, buf, sizeof(buf), &n, nullptr) && n > 0) data.append(buf, n);
+    CloseHandle(h);
+    std::wstring w = FromUtf8(data);
+    size_t pos = 0;
+    while (pos < w.size())
     {
-        std::wstring base = r.name;
+        size_t e = w.find(L'\n', pos);
+        std::wstring line = w.substr(pos, e == std::wstring::npos ? std::wstring::npos : e - pos);
+        pos = e == std::wstring::npos ? w.size() : e + 1;
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        std::vector<std::wstring> f;
+        size_t a = 0;
+        for (;;) { size_t t = line.find(L'\t', a); f.push_back(line.substr(a, t == std::wstring::npos ? std::wstring::npos : t - a)); if (t == std::wstring::npos) break; a = t + 1; }
+        if (f.size() < 5 || f[0].empty()) continue;
+        Known k;
+        k.key = f[0];
+        k.name = f[1];
+        k.kind = (Kind)std::max(0, std::min((int)KOther, _wtoi(f[2].c_str())));
+        k.pct = _wtoi(f[3].c_str());
+        ULONGLONG t = _wcstoui64(f[4].c_str(), nullptr, 10);
+        k.when.dwLowDateTime = (DWORD)t;
+        k.when.dwHighDateTime = (DWORD)(t >> 32);
+        g_known[k.key] = k;
+    }
+}
+
+static void SaveKnown()
+{
+    ULONGLONG now = FtToU64(NowFt());
+    std::wstring s;
+    for (auto& kv : g_known)
+    {
+        const Known& k = kv.second;
+        if (now - FtToU64(k.when) > kForgetAfter) continue;
+        s += k.key + L"\t" + k.name + L"\t" + std::to_wstring((int)k.kind) + L"\t" + std::to_wstring(k.pct) + L"\t" + std::to_wstring(FtToU64(k.when)) + L"\r\n";
+    }
+    WriteFileUtf8(KnownFile(), s, false);
+    g_knownDirty = false;
+}
+
+// "just now", "5 min ago", "3 h ago", "2 d ago"
+static std::wstring Ago(FILETIME when)
+{
+    ULONGLONG now = FtToU64(NowFt()), t = FtToU64(when);
+    ULONGLONG sec = now > t ? (now - t) / 10000000ULL : 0;
+    if (sec < 60) return L"just now";
+    if (sec < 3600) return std::to_wstring(sec / 60) + L" min ago";
+    if (sec < 86400) return std::to_wstring(sec / 3600) + L" h ago";
+    return std::to_wstring(sec / 86400) + L" d ago";
+}
+
+// Builds the connected and not connected lists with display names. Numbering for devices that share a name
+// ("DualSense 1", "DualSense 2") is worked out over every known device, so a name never changes when one
+// of them disconnects.
+static void BuildLists(std::vector<Reading>& on, std::vector<Reading>& off)
+{
+    on.clear();
+    off.clear();
+    ULONGLONG now = FtToU64(NowFt());
+    std::map<std::wstring, int> counts, idx;
+    for (auto& kv : g_known) counts[kv.second.name]++;
+    for (auto& kv : g_known)
+    {
+        const Known& k = kv.second;
+        std::wstring base = k.name;
         if (counts[base] > 1) base += L" " + std::to_wstring(++idx[base]);
         std::wstring shown;
         if (!DisplayName(base, shown)) continue;
-        Reading c = r;
-        c.name = shown;
-        if (c.kind == KOther) c.kind = GuessKind(shown);
-        list.push_back(c);
+        auto it = g_cache.find(k.key);
+        Reading r;
+        if (it != g_cache.end()) r = it->second;
+        else
+        {
+            if (now - FtToU64(k.when) > kForgetAfter) continue;
+            r.key = k.key;
+            r.pct = k.pct;
+            r.kind = k.kind;
+            r.seenFt = k.when;
+        }
+        r.name = shown;
+        if (r.kind == KOther) r.kind = GuessKind(shown);
+        (it != g_cache.end() ? on : off).push_back(r);
     }
-    std::sort(list.begin(), list.end(), [](const Reading& a, const Reading& b) {
+    std::sort(on.begin(), on.end(), [](const Reading& a, const Reading& b) {
         if (a.kind != b.kind) return a.kind < b.kind;
         return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
     });
-    return list;
+    std::sort(off.begin(), off.end(), [](const Reading& a, const Reading& b) { return FtToU64(a.seenFt) > FtToU64(b.seenFt); });
 }
 
-// ================================================================== popup panel
-static SIZE PopupSize(size_t rows)
+// ================================================================== overlay shortcut settings
+static std::wstring SettingsFile() { return ConfigFolder() + L"\\settings.ini"; }
+
+static void LoadSettings()
 {
-    return { Px(300), Px(52) + (int)std::max<size_t>(1, rows) * Px(50) + Px(14) };
+    std::wstring f = SettingsFile();
+    g_hkEnabled = GetPrivateProfileIntW(L"Overlay", L"Enabled", 1, f.c_str()) != 0;
+    g_hkMods = GetPrivateProfileIntW(L"Overlay", L"Modifiers", MOD_CONTROL | MOD_ALT, f.c_str());
+    g_hkVk = GetPrivateProfileIntW(L"Overlay", L"Key", 'V', f.c_str());
 }
 
-static RECT CloseRect(int w)
+static void SaveSettings()
 {
-    int d = Px(26);
-    return { w - Px(10) - d, Px(10), w - Px(10), Px(10) + d };
+    std::wstring f = SettingsFile();
+    WritePrivateProfileStringW(L"Overlay", L"Enabled", g_hkEnabled ? L"1" : L"0", f.c_str());
+    WritePrivateProfileStringW(L"Overlay", L"Modifiers", std::to_wstring(g_hkMods).c_str(), f.c_str());
+    WritePrivateProfileStringW(L"Overlay", L"Key", std::to_wstring(g_hkVk).c_str(), f.c_str());
 }
 
+static std::wstring ShortcutText(UINT mods, UINT vk)
+{
+    std::wstring s;
+    if (mods & MOD_CONTROL) s += L"Ctrl+";
+    if (mods & MOD_ALT) s += L"Alt+";
+    if (mods & MOD_SHIFT) s += L"Shift+";
+    if (mods & MOD_WIN) s += L"Win+";
+    wchar_t name[64] = {};
+    LONG sc = (LONG)MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) << 16;
+    if (vk >= VK_PRIOR && vk <= VK_HELP) sc |= 1 << 24;   // extended keys (arrows, Home, Insert, ...)
+    if (!GetKeyNameTextW(sc, name, 64)) swprintf(name, 64, L"Key %u", vk);
+    return s + name;
+}
+
+static bool RegisterOverlayHotkey()
+{
+    UnregisterHotKey(g_host, kOverlayHotkey);
+    if (!g_hkEnabled) return true;
+    return RegisterHotKey(g_host, kOverlayHotkey, g_hkMods | MOD_NOREPEAT, g_hkVk) != 0;
+}
+
+// ================================================================== drawing the panel and the overlay
 static const wchar_t* Glyph(Kind k)
 {
     switch (k)
@@ -918,10 +1099,25 @@ static HFONT MakeGlyphFont()
     return MakeFont(L"Segoe UI Symbol", 13.f, FW_NORMAL);
 }
 
-static void PaintPopup(HDC target, int w, int h)
+// Layout (in 96 dpi units): header 52, a connected row 50, the "Not connected" label 30, a not connected row 34.
+static SIZE PanelSize(size_t on, size_t off, bool overlay)
 {
-    const COLORREF fg = RGB(240, 240, 240), dim = RGB(160, 160, 160);
-    const RGBA bg = { 32, 32, 32, 255 }, track = { 60, 60, 60, 255 };
+    int h = overlay ? Px(12) : Px(52);
+    h += (int)std::max<size_t>(1, on) * Px(50);
+    if (!overlay && off) h += Px(30) + (int)off * Px(34);
+    return { overlay ? Px(290) : Px(300), h + Px(overlay ? 4 : 14) };
+}
+
+static RECT CloseRect(int w)
+{
+    int d = Px(26);
+    return { w - Px(10) - d, Px(10), w - Px(10), Px(10) + d };
+}
+
+static void PaintPanel(HDC target, int w, int h, const std::vector<Reading>& on, const std::vector<Reading>& off, bool overlay)
+{
+    const COLORREF fg = RGB(240, 240, 240), dim = RGB(160, 160, 160), faint = RGB(115, 115, 115);
+    const RGBA bg = overlay ? RGBA{ 26, 26, 26, 255 } : RGBA{ 32, 32, 32, 255 }, track = { 60, 60, 60, 255 };
 
     BITMAPINFO bi = {};
     bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
@@ -938,20 +1134,23 @@ static void PaintPopup(HDC target, int w, int h)
 
     // ---- text (GDI, ClearType on the opaque background)
     SetBkMode(mem, TRANSPARENT);
-    SelectObject(mem, g_fTitle);
-    SetTextColor(mem, fg);
-    TextOutW(mem, Px(17), Px(15), L"Battery", 7);
-
-    float y = (float)Px(52);
-    if (g_shown.empty())
+    if (!overlay)
     {
+        SelectObject(mem, g_fTitle);
+        SetTextColor(mem, fg);
+        TextOutW(mem, Px(17), Px(15), L"Battery", 7);
+    }
+    float y = (float)(overlay ? Px(6) : Px(52));
+    if (on.empty())
+    {
+        const wchar_t* msg = g_haveResults ? L"No devices connected" : L"Looking for devices...";
         SelectObject(mem, g_fName);
         SetTextColor(mem, dim);
-        TextOutW(mem, Px(17), (int)y + Px(15), L"Looking for devices...", 22);
+        TextOutW(mem, Px(17), (int)y + Px(15), msg, (int)wcslen(msg));
     }
     const int textX = Px(50), right = w - Px(16);
     std::vector<float> rowY;
-    for (const Reading& r : g_shown)
+    for (const Reading& r : on)
     {
         rowY.push_back(y);
         SelectObject(mem, g_fGlyph);
@@ -970,20 +1169,51 @@ static void PaintPopup(HDC target, int w, int h)
         DrawTextW(mem, r.name.c_str(), (int)r.name.size(), &nr, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | DT_LEFT | DT_TOP);
         y += Px(50);
     }
+
+    // ---- not connected: grey rows with the last level and when the device was seen
+    if (!overlay) g_offHits.clear();
+    if (!overlay && !off.empty())
+    {
+        SelectObject(mem, g_fSmall);
+        SetTextColor(mem, faint);
+        TextOutW(mem, Px(17), (int)y + Px(9), L"Not connected", 13);
+        y += Px(30);
+        for (const Reading& r : off)
+        {
+            g_offHits.push_back({ { 0, (int)y, w, (int)y + Px(34) }, r.key });
+            SelectObject(mem, g_fGlyph);
+            SetTextColor(mem, faint);
+            TextOutW(mem, Px(15), (int)y + Px(5), Glyph(r.kind), 1);
+
+            std::wstring meta = (r.pct < 0 ? std::wstring(L"--") : std::to_wstring(r.pct) + L"%") + L" \x00B7 " + Ago(r.seenFt);
+            SelectObject(mem, g_fSmall);
+            SIZE msz; GetTextExtentPoint32W(mem, meta.c_str(), (int)meta.size(), &msz);
+            TextOutW(mem, right - msz.cx, (int)y + Px(9), meta.c_str(), (int)meta.size());
+
+            SelectObject(mem, g_fName);
+            SetTextColor(mem, dim);
+            RECT nr = { textX + Px(2), (int)y + Px(7), right - msz.cx - Px(8), (int)y + Px(28) };
+            DrawTextW(mem, r.name.c_str(), (int)r.name.size(), &nr, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX | DT_LEFT | DT_TOP);
+            y += Px(34);
+        }
+    }
     GdiFlush();
 
     // ---- shapes (anti-aliased, drawn straight into the pixels)
-    RECT cr = CloseRect(w);
-    float ccx = (cr.left + cr.right) / 2.f, ccy = (cr.top + cr.bottom) / 2.f, arm = Px(4.5f) * 1.f, th = std::max(1.4f, 1.6f * g_s) / 2.f;
-    RGBA xc = g_closeHover ? RGBA{ 255, 255, 255, 255 } : RGBA{ 160, 160, 160, 255 };
-    Pt a1 = { ccx - arm, ccy - arm }, b1 = { ccx + arm, ccy + arm }, a2 = { ccx - arm, ccy + arm }, b2 = { ccx + arm, ccy - arm };
-    FillAA(c, ccx - arm - 2, ccy - arm - 2, ccx + arm + 2, ccy + arm + 2, xc, [&](float px, float py) {
-        return SegDist(px, py, a1, b1) <= th || SegDist(px, py, a2, b2) <= th;
-    });
-
-    for (size_t i = 0; i < g_shown.size(); i++)
+    if (!overlay)
     {
-        const Reading& r = g_shown[i];
+        RECT cr = CloseRect(w);
+        float ccx = (cr.left + cr.right) / 2.f, ccy = (cr.top + cr.bottom) / 2.f, arm = (float)Px(4.5f), th = std::max(1.4f, 1.6f * g_s) / 2.f;
+        RGBA xc = g_closeHover ? RGBA{ 255, 255, 255, 255 } : RGBA{ 160, 160, 160, 255 };
+        Pt a1 = { ccx - arm, ccy - arm }, b1 = { ccx + arm, ccy + arm }, a2 = { ccx - arm, ccy + arm }, b2 = { ccx + arm, ccy - arm };
+        FillAA(c, ccx - arm - 2, ccy - arm - 2, ccx + arm + 2, ccy + arm + 2, xc, [&](float px, float py) {
+            return SegDist(px, py, a1, b1) <= th || SegDist(px, py, a2, b2) <= th;
+        });
+    }
+
+    for (size_t i = 0; i < on.size(); i++)
+    {
+        const Reading& r = on[i];
         float ry = rowY[i];
         if (r.charging || r.stale)
         {
@@ -1001,7 +1231,7 @@ static void PaintPopup(HDC target, int w, int h)
             else
             {
                 // crescent: a disc with a second, offset disc cut out of its upper right
-                float mr = Px(5.f) * 1.f, ox = cx + Px(2.4f), oy = cy - Px(2.f), cr2 = mr * 0.82f;
+                float mr = (float)Px(5.f), ox = cx + Px(2.4f), oy = cy - Px(2.f), cr2 = mr * 0.82f;
                 FillAA(c, cx - rad, cy - rad, cx + rad, cy + rad, LevelColor(-1), [&](float px, float py) {
                     bool inMoon = (px - cx) * (px - cx) + (py - cy) * (py - cy) <= mr * mr;
                     bool inCut = (px - ox) * (px - ox) + (py - oy) * (py - oy) <= cr2 * cr2;
@@ -1024,6 +1254,7 @@ static void PaintPopup(HDC target, int w, int h)
     DeleteDC(mem);
 }
 
+// ================================================================== popup panel
 static void HidePopup()
 {
     if (!IsWindowVisible(g_popup)) return;
@@ -1031,6 +1262,18 @@ static void HidePopup()
     g_closeHover = false;
     g_lastHidden = GetTickCount64();
     TrimMemory();
+}
+
+// Resize the visible panel to its rows, keeping its bottom edge in place.
+static void RefreshPopup()
+{
+    if (!IsWindowVisible(g_popup)) return;
+    BuildLists(g_on, g_off);
+    RECT wr; GetWindowRect(g_popup, &wr);
+    SIZE sz = PanelSize(g_on.size(), g_off.size(), false);
+    if (wr.bottom - wr.top != sz.cy)
+        SetWindowPos(g_popup, nullptr, wr.left, wr.bottom - sz.cy, sz.cx, sz.cy, SWP_NOZORDER | SWP_NOACTIVATE);
+    InvalidateRect(g_popup, nullptr, FALSE);
 }
 
 static LRESULT CALLBACK PopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -1042,7 +1285,7 @@ static LRESULT CALLBACK PopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(hwnd, &ps);
         RECT rc; GetClientRect(hwnd, &rc);
-        PaintPopup(dc, rc.right, rc.bottom);
+        PaintPanel(dc, rc.right, rc.bottom, g_on, g_off, false);
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -1076,6 +1319,29 @@ static LRESULT CALLBACK PopupProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         RECT cr = CloseRect(rc.right);
         POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         if (PtInRect(&cr, p)) HidePopup();
+        return 0;
+    }
+    case WM_RBUTTONUP:
+    {
+        // right click a not connected device to forget it
+        POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        for (const RowHit& hit : g_offHits)
+        {
+            if (!PtInRect(&hit.rc, p)) continue;
+            HMENU m = CreatePopupMenu();
+            AppendMenuW(m, MF_STRING, ID_FORGET, L"Forget this device");
+            POINT sp = p;
+            ClientToScreen(hwnd, &sp);
+            int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, sp.x, sp.y, 0, hwnd, nullptr);
+            DestroyMenu(m);
+            if (cmd == ID_FORGET)
+            {
+                g_known.erase(hit.key);
+                SaveKnown();
+                RefreshPopup();
+            }
+            break;
+        }
         return 0;
     }
     }
@@ -1135,10 +1401,166 @@ static void TogglePopup()
 {
     if (IsWindowVisible(g_popup)) { HidePopup(); return; }
     if (GetTickCount64() - g_lastHidden < 300) return;   // the click that just closed it
-    g_shown = Sorted();
-    PlacePopup(TrayAnchor(), PopupSize(g_shown.size()));
+    BuildLists(g_on, g_off);
+    PlacePopup(TrayAnchor(), PanelSize(g_on.size(), g_off.size(), false));
     SetForegroundWindow(g_popup);
     InvalidateRect(g_popup, nullptr, FALSE);
+}
+
+// ================================================================== overlay (shortcut, 5 seconds, click-through)
+static std::vector<Reading> g_overlayRows;
+
+static LRESULT CALLBACK OverlayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc; GetClientRect(hwnd, &rc);
+        static const std::vector<Reading> none;
+        PaintPanel(dc, rc.right, rc.bottom, g_overlayRows, none, true);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    case WM_TIMER:
+        KillTimer(hwnd, 1);
+        ShowWindow(hwnd, SW_HIDE);
+        g_overlayRows.clear();
+        g_overlayRows.shrink_to_fit();
+        TrimMemory();
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void ToggleOverlay()
+{
+    if (IsWindowVisible(g_overlay)) { SendMessageW(g_overlay, WM_TIMER, 1, 0); return; }
+    std::vector<Reading> off;
+    BuildLists(g_overlayRows, off);
+    SIZE sz = PanelSize(g_overlayRows.size(), 0, true);
+    // top right of the screen you are working on (the one with the active window)
+    MONITORINFO mi = { sizeof(mi) };
+    GetMonitorInfoW(MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY), &mi);
+    int x = mi.rcWork.right - sz.cx - Px(24), y = mi.rcWork.top + Px(24);
+    SetWindowRgn(g_overlay, CreateRoundRectRgn(0, 0, sz.cx + 1, sz.cy + 1, Px(16), Px(16)), FALSE);
+    SetWindowPos(g_overlay, HWND_TOPMOST, x, y, sz.cx, sz.cy, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(g_overlay, nullptr, FALSE);
+    SetTimer(g_overlay, 1, 5000, nullptr);
+}
+
+// ================================================================== settings window (overlay shortcut)
+static HFONT g_uiFont;
+
+static void SetHotkeyField(HWND field)
+{
+    BYTE f = 0;
+    if (g_hkMods & MOD_SHIFT) f |= HOTKEYF_SHIFT;
+    if (g_hkMods & MOD_CONTROL) f |= HOTKEYF_CONTROL;
+    if (g_hkMods & MOD_ALT) f |= HOTKEYF_ALT;
+    SendMessageW(field, HKM_SETHOTKEY, MAKEWORD(g_hkVk, f), 0);
+}
+
+static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_CREATE:
+    {
+        auto add = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id) {
+            HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, Px(x), Px(y), Px(w), Px(h), hwnd, (HMENU)(INT_PTR)id, g_inst, nullptr);
+            SendMessageW(c, WM_SETFONT, (WPARAM)g_uiFont, TRUE);
+            return c;
+        };
+        add(L"STATIC", L"Show your battery levels on screen for 5 seconds, even over a game.", 0, 16, 12, 330, 36, 0);
+        HWND en = add(L"BUTTON", L"Use a keyboard shortcut", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 54, 300, 22, IDC_ENABLE);
+        SendMessageW(en, BM_SETCHECK, g_hkEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
+        add(L"STATIC", L"Shortcut:", 0, 16, 92, 70, 20, 0);
+        HWND hk = add(HOTKEY_CLASSW, L"", WS_BORDER | WS_TABSTOP, 90, 89, 200, 24, IDC_HOTKEY);
+        SendMessageW(hk, HKM_SETRULES, HKCOMB_NONE | HKCOMB_S, MAKELPARAM(HOTKEYF_CONTROL | HOTKEYF_ALT, 0));   // a modifier is required
+        SetHotkeyField(hk);
+        EnableWindow(hk, g_hkEnabled);
+        add(L"STATIC", L"Click the box, then press the keys you want.", 0, 90, 118, 260, 20, 0);
+        add(L"BUTTON", L"Save", BS_DEFPUSHBUTTON | WS_TABSTOP, 172, 152, 84, 28, IDOK);
+        add(L"BUTTON", L"Cancel", WS_TABSTOP, 262, 152, 84, 28, IDCANCEL);
+        UnregisterHotKey(g_host, kOverlayHotkey);   // so pressing the current shortcut here does not open the overlay
+        return 0;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wp))
+        {
+        case IDC_ENABLE:
+            EnableWindow(GetDlgItem(hwnd, IDC_HOTKEY), SendDlgItemMessageW(hwnd, IDC_ENABLE, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            return 0;
+        case IDOK:
+        {
+            bool enabled = SendDlgItemMessageW(hwnd, IDC_ENABLE, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            WORD hk = (WORD)SendDlgItemMessageW(hwnd, IDC_HOTKEY, HKM_GETHOTKEY, 0, 0);
+            UINT vk = LOBYTE(hk), f = HIBYTE(hk), mods = 0;
+            if (f & HOTKEYF_SHIFT) mods |= MOD_SHIFT;
+            if (f & HOTKEYF_CONTROL) mods |= MOD_CONTROL;
+            if (f & HOTKEYF_ALT) mods |= MOD_ALT;
+            if (enabled && (!vk || !mods))
+            {
+                MessageBoxW(hwnd, L"Press a shortcut that includes Ctrl, Alt or Shift.", L"BatteryTray", MB_ICONINFORMATION);
+                return 0;
+            }
+            bool oldEnabled = g_hkEnabled;
+            UINT oldMods = g_hkMods, oldVk = g_hkVk;
+            g_hkEnabled = enabled;
+            if (enabled) { g_hkMods = mods; g_hkVk = vk; }
+            if (!RegisterOverlayHotkey())
+            {
+                std::wstring m = L"Another app already uses " + ShortcutText(g_hkMods, g_hkVk) + L". Pick a different shortcut.";
+                g_hkEnabled = oldEnabled; g_hkMods = oldMods; g_hkVk = oldVk;
+                MessageBoxW(hwnd, m.c_str(), L"BatteryTray", MB_ICONWARNING);
+                return 0;
+            }
+            SaveSettings();
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        case IDCANCEL:
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        RegisterOverlayHotkey();   // back to the saved shortcut
+        g_settings = nullptr;
+        TrimMemory();
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void OpenSettings()
+{
+    if (g_settings) { SetForegroundWindow(g_settings); return; }
+    if (!g_uiFont)
+    {
+        NONCLIENTMETRICSW ncm = { sizeof(ncm) };
+        SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
+        g_uiFont = CreateFontIndirectW(&ncm.lfMessageFont);
+    }
+    RECT rc = { 0, 0, Px(362), Px(196) };
+    DWORD style = WS_CAPTION | WS_SYSMENU | WS_POPUP;
+    AdjustWindowRectEx(&rc, style, FALSE, WS_EX_DLGMODALFRAME);
+    int w = rc.right - rc.left, h = rc.bottom - rc.top;
+    MONITORINFO mi = { sizeof(mi) };
+    POINT cur; GetCursorPos(&cur);
+    GetMonitorInfoW(MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST), &mi);
+    int x = (mi.rcWork.left + mi.rcWork.right - w) / 2, y = (mi.rcWork.top + mi.rcWork.bottom - h) / 2;
+    g_settings = CreateWindowExW(WS_EX_DLGMODALFRAME, L"BatteryTraySettings", L"BatteryTray overlay shortcut", style,
+                                 x, y, w, h, nullptr, nullptr, g_inst, nullptr);
+    ShowWindow(g_settings, SW_SHOW);
+    SetForegroundWindow(g_settings);
 }
 
 // ================================================================== tray icon + results
@@ -1179,34 +1601,63 @@ static std::wstring ShortName(std::wstring n)
 static void Apply(std::vector<Reading>& fresh, bool btPolled)
 {
     ULONGLONG now = GetTickCount64();
+    FILETIME nowFt = NowFt();
     std::set<std::wstring> seenBt;
     for (Reading& r : fresh)
     {
         r.seen = now;
+        r.seenFt = nowFt;
         if (r.key.rfind(L"bt:", 0) == 0) seenBt.insert(r.key);
         auto it = g_cache.find(r.key);
         if (r.keepLast)
         {
-            // still connected but unreadable: keep showing the last level we got, or "--" if none yet
-            if (it != g_cache.end()) it->second.seen = now;
-            else { r.pct = -1; g_cache[r.key] = r; }
+            // still connected but its level can't be read right now: keep the last level we know
+            if (it != g_cache.end()) { it->second.seen = now; it->second.seenFt = nowFt; it->second.charging = r.charging; it->second.stale = false; }
+            else
+            {
+                auto k = g_known.find(r.key);
+                r.pct = k != g_known.end() ? k->second.pct : -1;
+                g_cache[r.key] = r;
+            }
             continue;
         }
-        if (r.stale && it != g_cache.end() && it->second.pct >= 0) { it->second.stale = true; continue; }   // keep last known number
+        if (r.stale && it != g_cache.end() && it->second.pct >= 0) { it->second.stale = true; it->second.seen = now; it->second.seenFt = nowFt; continue; }
+        if (r.stale && it == g_cache.end())
+        {
+            auto k = g_known.find(r.key);   // asleep since BatteryTray started: show the level from last time
+            if (k != g_known.end()) r.pct = k->second.pct;
+        }
         g_cache[r.key] = r;
     }
     for (auto it = g_cache.begin(); it != g_cache.end();)
     {
         bool expired = now - it->second.seen > it->second.ttl;
         bool btGone = btPolled && it->first.rfind(L"bt:", 0) == 0 && !seenBt.count(it->first);
-        it = (expired || btGone) ? g_cache.erase(it) : std::next(it);
+        if (expired || btGone)
+        {
+            g_known[it->first].when = it->second.seenFt;   // disconnected: remember when it was last seen
+            g_knownDirty = true;
+            it = g_cache.erase(it);
+        }
+        else ++it;
     }
+    for (auto& kv : g_cache)
+    {
+        Known& k = g_known[kv.first];
+        if (k.key.empty()) { k.key = kv.first; g_knownDirty = true; }
+        if (k.name != kv.second.name || k.kind != kv.second.kind) { k.name = kv.second.name; k.kind = kv.second.kind; g_knownDirty = true; }
+        if (kv.second.pct >= 0 && k.pct != kv.second.pct) { k.pct = kv.second.pct; g_knownDirty = true; }
+        k.when = nowFt;
+    }
+    if (g_knownDirty) SaveKnown();
+    g_haveResults = true;
 
-    std::vector<Reading> list = Sorted();
+    std::vector<Reading> on, off;
+    BuildLists(on, off);
     int lowest = -1;
     bool lowestCharging = false;
     std::wstring tip;
-    for (const Reading& r : list)
+    for (const Reading& r : on)
     {
         if (!r.stale && r.pct >= 0 && (lowest < 0 || r.pct < lowest)) { lowest = r.pct; lowestCharging = r.charging; }
         std::wstring part = ShortName(r.name) + L" " + (r.pct < 0 ? L"--" : std::to_wstring(r.pct) + L"%");
@@ -1228,33 +1679,24 @@ static void Apply(std::vector<Reading>& fresh, bool btPolled)
             else if (r.pct >= 30) g_warned.erase(r.key);
         }
     }
-    if (tip.empty()) tip = L"No battery devices found";
+    if (tip.empty()) tip = L"No devices connected";
     wcsncpy_s(g_nid.szTip, tip.c_str(), _TRUNCATE);
     g_nid.uFlags = NIF_TIP;
     Shell_NotifyIconW(NIM_MODIFY, &g_nid);
     SetIcon(lowest, lowestCharging);
 
-    if (IsWindowVisible(g_popup))
-    {
-        size_t before = g_shown.size();
-        g_shown = list;
-        if (before != list.size())
-        {
-            // keep the bottom edge where it is so the panel never grows over the taskbar
-            RECT wr; GetWindowRect(g_popup, &wr);
-            SIZE sz = PopupSize(list.size());
-            SetWindowPos(g_popup, nullptr, wr.left, wr.bottom - sz.cy, sz.cx, sz.cy, SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-        InvalidateRect(g_popup, nullptr, FALSE);
-    }
+    RefreshPopup();
+    if (IsWindowVisible(g_overlay)) { BuildLists(g_overlayRows, off); InvalidateRect(g_overlay, nullptr, FALSE); }
     TrimMemory();
 }
 
 static void ShowMenu()
 {
+    std::wstring shortcut = L"Overlay shortcut (" + (g_hkEnabled ? ShortcutText(g_hkMods, g_hkVk) : std::wstring(L"off")) + L")...";
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, ID_REFRESH, L"Refresh now");
     AppendMenuW(m, MF_STRING | (StartupEnabled() ? MF_CHECKED : 0), ID_STARTUP, L"Start with Windows");
+    AppendMenuW(m, MF_STRING, ID_SHORTCUT, shortcut.c_str());
     AppendMenuW(m, MF_STRING, ID_RENAME, L"Rename or hide devices...");
     AppendMenuW(m, MF_STRING, ID_DIAG, L"Save diagnostics");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -1266,6 +1708,13 @@ static void ShowMenu()
     DestroyMenu(m);
 }
 
+static void SaveOnExit()
+{
+    FILETIME nowFt = NowFt();
+    for (auto& kv : g_cache) g_known[kv.first].when = nowFt;
+    SaveKnown();
+}
+
 static LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg == g_taskbarCreated && g_taskbarCreated) { g_iconState.clear(); AddTrayIcon(); return 0; }   // Explorer restarted
@@ -1274,6 +1723,9 @@ static LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_TRAY:
         if (lp == WM_LBUTTONUP) TogglePopup();
         else if (lp == WM_RBUTTONUP) ShowMenu();
+        return 0;
+    case WM_HOTKEY:
+        if (wp == kOverlayHotkey) ToggleOverlay();
         return 0;
     case WM_RESULTS:
     {
@@ -1287,6 +1739,7 @@ static LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         {
         case ID_REFRESH: g_tick = 0; SetEvent(g_wake); break;
         case ID_STARTUP: ToggleStartup(); break;
+        case ID_SHORTCUT: OpenSettings(); break;
         case ID_RENAME: ShellExecuteW(nullptr, L"open", L"notepad.exe", (L"\"" + NamesFile() + L"\"").c_str(), nullptr, SW_SHOWNORMAL); break;
         case ID_DIAG: { HANDLE t = CreateThread(nullptr, 0, DiagnosticsThread, nullptr, 0, nullptr); if (t) CloseHandle(t); break; }
         case ID_EXIT: DestroyWindow(hwnd); break;
@@ -1295,9 +1748,14 @@ static LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_SETTINGCHANGE:
         g_iconState.clear();   // taskbar theme may have changed: redraw the icon on the next update
         return 0;
+    case WM_ENDSESSION:
+        if (wp) SaveOnExit();  // Windows is shutting down or signing out
+        return 0;
     case WM_DESTROY:
+        SaveOnExit();
         g_quit = true;
         SetEvent(g_wake);
+        UnregisterHotKey(hwnd, kOverlayHotkey);
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         PostQuitMessage(0);
         return 0;
@@ -1323,15 +1781,22 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     if (auto f = (SetInfo)(void*)GetProcAddress(GetModuleHandleW(L"kernel32"), "SetProcessInformation")) f(GetCurrentProcess(), 4, &pt, sizeof(pt));
     SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
 
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_HOTKEY_CLASS | ICC_STANDARD_CLASSES };
+    InitCommonControlsEx(&icc);
+
     HDC dc = GetDC(nullptr);
     g_s = GetDeviceCaps(dc, LOGPIXELSX) / 96.f;
     ReleaseDC(nullptr, dc);
     g_fTitle = MakeFont(L"Segoe UI", 10.5f, FW_SEMIBOLD);
     g_fName = MakeFont(L"Segoe UI", 9.75f, FW_NORMAL);
+    g_fSmall = MakeFont(L"Segoe UI", 8.25f, FW_NORMAL);
     g_fPct = MakeFont(L"Segoe UI", 9.75f, FW_SEMIBOLD);
     g_fGlyph = MakeGlyphFont();
     EnsureNamesFile();
+    LoadKnown();
+    LoadSettings();
 
+    HICON appIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     WNDCLASSEXW wc = { sizeof(wc) };
     wc.lpfnWndProc = HostProc;
     wc.hInstance = inst;
@@ -1344,15 +1809,34 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     pc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     pc.lpszClassName = L"BatteryTrayPanel";
     RegisterClassExW(&pc);
+    WNDCLASSEXW oc = { sizeof(oc) };
+    oc.lpfnWndProc = OverlayProc;
+    oc.hInstance = inst;
+    oc.lpszClassName = L"BatteryTrayOverlay";
+    RegisterClassExW(&oc);
+    WNDCLASSEXW sc = { sizeof(sc) };
+    sc.lpfnWndProc = SettingsProc;
+    sc.hInstance = inst;
+    sc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    sc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    sc.hIcon = appIcon;
+    sc.hIconSm = appIcon;
+    sc.lpszClassName = L"BatteryTraySettings";
+    RegisterClassExW(&sc);
 
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     g_host = CreateWindowExW(0, L"BatteryTrayHost", L"BatteryTray", 0, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
     g_popup = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"BatteryTrayPanel", L"Battery", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, inst, nullptr);
+    // overlay: never takes focus, clicks go through it to the game, slightly see-through
+    g_overlay = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                                L"BatteryTrayOverlay", L"Battery overlay", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, inst, nullptr);
+    SetLayeredWindowAttributes(g_overlay, 0, 238, LWA_ALPHA);
     int round = 2;
     DwmSetWindowAttribute(g_popup, 33, &round, sizeof(round));   // Windows 11 rounded corners
 
     g_icon = MakeBatteryIcon(GetSystemMetrics(SM_CXSMICON), -1, false, LightTaskbar());
     AddTrayIcon();
+    if (!RegisterOverlayHotkey()) Log(L"overlay shortcut " + ShortcutText(g_hkMods, g_hkVk) + L" is taken by another app");
 
     g_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     HANDLE worker = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
@@ -1361,6 +1845,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     MSG m;
     while (GetMessageW(&m, nullptr, 0, 0) > 0)
     {
+        if (g_settings && IsDialogMessageW(g_settings, &m)) continue;   // Tab, Enter and Esc in the settings window
         TranslateMessage(&m);
         DispatchMessageW(&m);
     }
