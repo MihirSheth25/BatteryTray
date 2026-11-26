@@ -30,10 +30,6 @@ directly, so Razer Synapse and the YUNZII Driver do not need to stay open just t
 - **Rename or hide devices** with a plain text file.
 - **Start with Windows** from the tray menu.
 
-<p align="center">
-  <img src="docs/tray-icon.png" alt="Tray icon on dark and light taskbars, normal and charging" width="640">
-</p>
-
 ## Screenshots
 
 <table>
