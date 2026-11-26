@@ -25,8 +25,9 @@ directly, so Razer Synapse and the YUNZII Driver do not need to stay open just t
   game. It never takes focus and clicks go straight through it. Change the shortcut or turn it off
   from the tray menu.
 - **Low battery alert:** one Windows notification per device at 15%, reset once it is charged again.
-- **Tiny footprint:** a single 340 KB native executable with no runtime. About 2 MB working set,
-  3 MB private memory, Windows 11 efficiency mode and below normal priority.
+- **Tiny footprint:** a single 370 KB native executable with no runtime. About 2.7 MB private memory
+  and under 1 MB in RAM at rest, with Windows 11 efficiency mode and below normal priority.
+  See [docs/performance.md](docs/performance.md) for how this is measured.
 - **Rename or hide devices** with a plain text file.
 - **Start with Windows** from the tray menu.
 
