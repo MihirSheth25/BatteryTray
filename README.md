@@ -34,6 +34,19 @@ directly, so Razer Synapse and the YUNZII Driver do not need to stay open just t
   <img src="docs/tray-icon.png" alt="Tray icon on dark and light taskbars, normal and charging" width="640">
 </p>
 
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center"><img src="docs/panel-not-connected.png" alt="Panel with a headset under Not connected" width="340"><br><sub>Devices that are off keep their last level</sub></td>
+    <td align="center"><img src="docs/menu.png" alt="Tray menu styled like the panel" width="320"><br><sub>Tray menu</sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/shortcut.png" alt="Overlay shortcut window" width="380"><br><sub>Overlay shortcut settings</sub></td>
+    <td align="center"><img src="docs/shortcut-recording.png" alt="Recording a new overlay shortcut" width="380"><br><sub>Recording a new shortcut</sub></td>
+  </tr>
+</table>
+
 ## Supported devices
 
 | Device | Connection | How the level is read |
