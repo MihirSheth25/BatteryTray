@@ -1461,11 +1461,10 @@ struct SettingsUi
     std::wstring message;      // hint or error under the field
     bool error = false;
     int hover = 0;             // which control the mouse is over
+    bool tip = false;          // tooltip for the pencil / stop icon is showing
 };
 static SettingsUi g_su;
-enum { SU_NONE, SU_CLOSE, SU_TOGGLE, SU_FIELD, SU_SAVE, SU_CANCEL };
-
-static const wchar_t* kSuHint = L"Click the box, then press the keys you want.";
+enum { SU_NONE, SU_CLOSE, SU_TOGGLE, SU_FIELD, SU_ICON, SU_SAVE, SU_CANCEL };
 
 static SIZE SettingsSize() { return { Px(360), Px(266) }; }
 
@@ -1476,6 +1475,7 @@ static RECT SuRect(int which, int w)
     case SU_CLOSE: return CloseRect(w);
     case SU_TOGGLE: return { w - Px(20) - Px(42), Px(104), w - Px(20), Px(104) + Px(24) };
     case SU_FIELD: return { Px(20), Px(140), w - Px(20), Px(176) };
+    case SU_ICON: return { w - Px(20) - Px(36), Px(140), w - Px(20), Px(176) };   // pencil, or stop while recording
     case SU_SAVE: return { w - Px(20) - Px(184), Px(214), w - Px(20) - Px(96), Px(246) };
     case SU_CANCEL: return { w - Px(20) - Px(88), Px(214), w - Px(20), Px(246) };
     }
@@ -1534,6 +1534,18 @@ static void PaintSettings(HDC target, int w, int h)
         });
     };
 
+    // tooltip for the icon at the end of the field (measured now, drawn below the icon)
+    const wchar_t* tipText = g_su.capturing ? L"Stop recording (Esc)" : L"Change shortcut";
+    RECT tipRc = {};
+    if (g_su.tip && g_su.enabled)
+    {
+        HGDIOBJ of = SelectObject(mem, g_fSmall);
+        SIZE ts; GetTextExtentPoint32W(mem, tipText, (int)wcslen(tipText), &ts);
+        SelectObject(mem, of);
+        RECT ic = SuRect(SU_ICON, w);
+        tipRc = { ic.right - ts.cx - Px(16), ic.bottom + Px(6), ic.right, ic.bottom + Px(6) + ts.cy + Px(10) };
+    }
+
     // ---- shapes first (text goes on top)
     RECT field = SuRect(SU_FIELD, w), save = SuRect(SU_SAVE, w), cancel = SuRect(SU_CANCEL, w), tog = SuRect(SU_TOGGLE, w);
     box(field, (float)Px(8), g_su.enabled ? RGBA{ 44, 44, 44, 255 } : RGBA{ 38, 38, 38, 255 });
@@ -1551,6 +1563,8 @@ static void PaintSettings(HDC target, int w, int h)
         FillAA(c, cx - r - 1, cy - r - 1, cx + r + 1, cy + r + 1, RGBA{ 255, 255, 255, 255 },
                [&](float px, float py) { return (px - cx) * (px - cx) + (py - cy) * (py - cy) <= r * r; });
     }
+
+    if (tipRc.right > tipRc.left) box(tipRc, (float)Px(6), RGBA{ 58, 58, 58, 255 });
 
     // close X, same as the panel
     {
@@ -1596,14 +1610,34 @@ static void PaintSettings(HDC target, int w, int h)
     else shown = g_su.vk ? Spaced(ShortcutText(g_su.mods, g_su.vk)) : L"Not set";
     SelectObject(mem, g_fPct);
     SetTextColor(mem, shownColor);
-    RECT fr = { field.left + Px(14), field.top, field.right - Px(14), field.bottom };
+    RECT ic = SuRect(SU_ICON, w);
+    RECT fr = { field.left + Px(14), field.top, ic.left, field.bottom };
     DrawTextW(mem, shown.c_str(), (int)shown.size(), &fr, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 
-    SelectObject(mem, g_fSmall);
-    SetTextColor(mem, g_su.error ? RGB(255, 105, 97) : (g_su.enabled ? dim : faint));
-    RECT mr = { Px(20), Px(182), w - Px(20), Px(204) };
-    const std::wstring& msg = g_su.message.empty() ? std::wstring(kSuHint) : g_su.message;
-    DrawTextW(mem, msg.c_str(), (int)msg.size(), &mr, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    // pencil at the end of the field, a red X while recording
+    {
+        bool hot = g_su.hover == SU_ICON;
+        COLORREF col = !g_su.enabled ? faint
+                     : g_su.capturing ? (hot ? RGB(255, 120, 112) : RGB(255, 69, 58))
+                     : (hot ? RGB(255, 255, 255) : dim);
+        SelectObject(mem, g_fGlyph);
+        SetTextColor(mem, col);
+        DrawTextW(mem, g_su.capturing ? L"\xE711" : L"\xE70F", 1, &ic, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+    }
+
+    if (!g_su.message.empty())   // only errors show here
+    {
+        SelectObject(mem, g_fSmall);
+        SetTextColor(mem, RGB(255, 105, 97));
+        RECT mr = { Px(20), Px(182), w - Px(20), Px(204) };
+        DrawTextW(mem, g_su.message.c_str(), (int)g_su.message.size(), &mr, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+    if (tipRc.right > tipRc.left)
+    {
+        SelectObject(mem, g_fSmall);
+        SetTextColor(mem, fg);
+        DrawTextW(mem, tipText, -1, &tipRc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+    }
 
     SelectObject(mem, g_fName);
     SetTextColor(mem, RGB(20, 20, 20));
@@ -1638,7 +1672,7 @@ static void SuSave(HWND hwnd)
 static int SuHit(HWND hwnd, POINT p)
 {
     RECT rc; GetClientRect(hwnd, &rc);
-    for (int which : { SU_CLOSE, SU_TOGGLE, SU_FIELD, SU_SAVE, SU_CANCEL })
+    for (int which : { SU_CLOSE, SU_TOGGLE, SU_ICON, SU_FIELD, SU_SAVE, SU_CANCEL })
     {
         RECT r = SuRect(which, rc.right);
         if (which == SU_TOGGLE) r.left = Px(20);   // the label toggles too
@@ -1678,14 +1712,26 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
         POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         int h = SuHit(hwnd, p);
-        if ((h == SU_FIELD) && !g_su.enabled) h = SU_NONE;
-        if (h != g_su.hover) { g_su.hover = h; InvalidateRect(hwnd, nullptr, FALSE); }
+        if ((h == SU_FIELD || h == SU_ICON) && !g_su.enabled) h = SU_NONE;
+        if (h != g_su.hover)
+        {
+            g_su.hover = h;
+            g_su.tip = false;
+            KillTimer(hwnd, 1);
+            if (h == SU_ICON) SetTimer(hwnd, 1, 450, nullptr);   // tooltip after a short hover, like Windows does
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
         TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE, hwnd, 0 };
         TrackMouseEvent(&t);
         return 0;
     }
     case WM_MOUSELEAVE:
-        if (g_su.hover) { g_su.hover = SU_NONE; InvalidateRect(hwnd, nullptr, FALSE); }
+        KillTimer(hwnd, 1);
+        if (g_su.hover || g_su.tip) { g_su.hover = SU_NONE; g_su.tip = false; InvalidateRect(hwnd, nullptr, FALSE); }
+        return 0;
+    case WM_TIMER:
+        KillTimer(hwnd, 1);
+        if (g_su.hover == SU_ICON) { g_su.tip = true; InvalidateRect(hwnd, nullptr, FALSE); }
         return 0;
     case WM_SETCURSOR:
         if (LOWORD(lp) == HTCLIENT)
@@ -1709,9 +1755,10 @@ static LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_su.enabled = !g_su.enabled;
             SuSetMessage(L"", false);
             break;
+        case SU_ICON:   // pencil starts recording, the red X stops it
         case SU_FIELD:
-            if (g_su.enabled && !wasCapturing) { g_su.capturing = true; SuSetMessage(L"Press Esc to stop without changing it.", false); }
-            else SuSetMessage(L"", false);
+            if (g_su.enabled && !wasCapturing) g_su.capturing = true;
+            SuSetMessage(L"", false);
             break;
         default:
             if (wasCapturing) SuSetMessage(L"", false);

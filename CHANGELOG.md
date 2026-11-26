@@ -4,6 +4,13 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.4.1] - 2026-11-26
+
+### Changed
+- The shortcut field has a pencil icon at its end that turns into a red X while recording, with a
+  tooltip ("Change shortcut", "Stop recording (Esc)"). The hint text under the field is gone; that
+  line only shows errors now.
+
 ## [1.4.0] - 2026-11-26
 
 ### Changed
@@ -83,6 +90,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Rename or hide devices with `names.txt`.
 - Low battery notifications, Start with Windows and diagnostics.
 
+[1.4.1]: https://github.com/MihirSheth25/BatteryTray/releases/tag/v1.4.1
 [1.4.0]: https://github.com/MihirSheth25/BatteryTray/releases/tag/v1.4.0
 [1.3.0]: https://github.com/MihirSheth25/BatteryTray/releases/tag/v1.3.0
 [1.2.0]: https://github.com/MihirSheth25/BatteryTray/releases/tag/v1.2.0
