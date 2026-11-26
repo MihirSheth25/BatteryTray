@@ -4,6 +4,16 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.3.0] - 2026-11-26
+
+### Added
+- Razer BlackShark V2 Pro (2020) headset battery, with a charging badge while it is on its charger.
+- "Not connected" section in the panel: devices that are off or unplugged keep their last level and
+  show how long ago they were seen. Right click one to forget it. Devices drop off after 30 days.
+- Overlay shortcut (Ctrl+Alt+V by default) that shows every level for 5 seconds over other windows,
+  without taking focus. The shortcut can be changed or turned off from the tray menu.
+- App icon and version information in the executable.
+
 ## [1.2.0] - 2026-11-26
 
 ### Fixed
@@ -66,6 +76,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Rename or hide devices with `names.txt`.
 - Low battery notifications, Start with Windows and diagnostics.
 
+[1.3.0]: https://github.com/MihirSheth25/BatteryTray/releases/tag/v1.3.0
 [1.2.0]: https://github.com/MihirSheth25/BatteryTray/releases/tag/v1.2.0
 [1.1.0]: https://github.com/MihirSheth25/BatteryTray/releases/tag/v1.1.0
 [1.0.0]: https://github.com/MihirSheth25/BatteryTray/releases/tag/v1.0.0

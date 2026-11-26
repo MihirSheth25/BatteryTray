@@ -5,8 +5,8 @@
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 One tray icon for the battery of every wireless peripheral on a Windows PC.
-BatteryTray reads Razer, YUNZII and DualSense devices directly, so Razer Synapse,
-the YUNZII Driver and Steam do not need to stay open just to check a battery level.
+BatteryTray reads Razer mice, keyboards and headsets, YUNZII receivers and DualSense controllers
+directly, so Razer Synapse and the YUNZII Driver do not need to stay open just to check a battery level.
 
 <p align="center">
   <img src="docs/panel.png" alt="BatteryTray panel" width="380">
@@ -19,9 +19,14 @@ the YUNZII Driver and Steam do not need to stay open just to check a battery lev
 - **Panel:** left click for every device with its level. A green bolt badge marks a device that is
   charging and a grey moon badge marks one that is asleep. The panel opens above the hidden icons
   flyout instead of covering it.
+- **Last seen:** devices that are off or unplugged stay in the panel under "Not connected", in grey,
+  with their last level and how long ago they were seen. Right click one to forget it.
+- **Overlay shortcut:** press **Ctrl+Alt+V** to see every level on screen for 5 seconds, even over a
+  game. It never takes focus and clicks go straight through it. Change the shortcut or turn it off
+  from the tray menu.
 - **Low battery alert:** one Windows notification per device at 15%, reset once it is charged again.
-- **Tiny footprint:** a single 290 KB native executable with no runtime. About 1.7 MB working set,
-  2.5 MB private memory, Windows 11 efficiency mode and below normal priority.
+- **Tiny footprint:** a single 340 KB native executable with no runtime. About 2 MB working set,
+  3 MB private memory, Windows 11 efficiency mode and below normal priority.
 - **Rename or hide devices** with a plain text file.
 - **Start with Windows** from the tray menu.
 
@@ -35,14 +40,13 @@ the YUNZII Driver and Steam do not need to stay open just to check a battery lev
 | --- | --- | --- |
 | Razer wireless mice and keyboards | HyperSpeed receiver or cable | Razer HID power command (class `0x07`, id `0x80`, charging `0x84`) |
 | YUNZII keyboards and mice | 2.4 GHz receiver | Receiver status query (`0xF7` feature report), the same one the YUNZII Driver sends |
+| Razer BlackShark V2 Pro (2020) | HyperSpeed receiver (`1532:0528`) | "Get battery" request as feature report `FF` on the receiver, answered by the headset about 100 ms later |
 | Sony DualSense and DualSense Edge | USB or Bluetooth | Status byte in the controller's input report |
 | Any Bluetooth device | Bluetooth | The battery value Windows keeps for the device |
 
 Tested with a Razer DeathAdder V4 Pro, a YUNZII RT75 Pro and two DualSense controllers.
-
-**Not supported yet:** the Razer BlackShark V2 Pro headset. Its receiver does not answer the
-standard Razer battery command, and the only known method needs a raw USB driver that would
-break Synapse.
+While the BlackShark V2 Pro is on its charger its level is not reliable, so the panel shows the
+last level it had with a charging badge.
 
 ## Install
 
@@ -58,8 +62,17 @@ To keep the icon visible on the taskbar instead of under the `^` arrow:
 | --- | --- |
 | Left click the icon | Open or close the panel |
 | Hover the icon | One line summary of every device |
-| Right click the icon | Refresh now, Start with Windows, Rename or hide devices, Save diagnostics, Exit |
+| Right click the icon | Refresh now, Start with Windows, Overlay shortcut, Rename or hide devices, Save diagnostics, Exit |
+| Right click a "Not connected" device | Forget it |
 | `Esc`, the X button or clicking elsewhere | Close the panel |
+| **Ctrl+Alt+V** (changeable) | Show the overlay for 5 seconds, press again to hide it |
+
+### Overlay shortcut
+
+**Overlay shortcut...** in the tray menu opens a small window where the shortcut can be changed
+(it needs Ctrl, Alt or Shift) or turned off. If another app already uses the shortcut you pick,
+BatteryTray says so and keeps the old one. The overlay shows up over borderless and windowed games;
+games running in exclusive fullscreen draw over everything, including it.
 
 ### Rename or hide devices
 
@@ -88,15 +101,18 @@ A background thread checks the devices and posts the results to the UI thread.
 | Source | Interval | Notes |
 | --- | --- | --- |
 | DualSense | 1 minute | Over USB the level is always available. Over Bluetooth it is only in the full reports that Steam turns on, so BatteryTray reads it while Steam is running and otherwise keeps the last level it saw. BatteryTray never changes the controller's mode, because games that use basic controller input stop seeing a controller in full mode. |
-| Razer, YUNZII | 2 minutes | Sleeping devices keep their last known level and get a moon badge. The receivers answer for sleeping devices, so checking never wakes them. |
+| Razer, YUNZII, BlackShark V2 Pro | 2 minutes | Sleeping devices keep their last known level and get a moon badge. The receivers answer for sleeping devices, so checking never wakes them. |
 | Windows Bluetooth value | 5 minutes | Scans every device on the PC, so it runs least often. |
+
+Settings live in `%APPDATA%\BatteryTray`: `names.txt` for names, `settings.ini` for the overlay
+shortcut and `devices.tsv` for the last seen list. Devices not seen for 30 days drop off the list.
 
 Everything is drawn without GDI+: shapes are anti-aliased with 4x4 supersampling straight into a
 32-bit bitmap, and text uses GDI with ClearType.
 
 ## Build
 
-**Windows** (MinGW-w64):
+**Windows** (MinGW-w64, which includes `g++` and `windres` for the icon and version info):
 
 ```powershell
 winget install BrechtSanders.WinLibs.POSIX.UCRT
