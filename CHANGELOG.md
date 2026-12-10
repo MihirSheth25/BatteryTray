@@ -4,6 +4,30 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.6.0] - 2026-12-10
+
+### Added
+- Devices window (tray menu, Devices), styled like the panel: rename a device, hide it from the
+  panel, the overlay and the tray icon, or forget one that is not connected. Changes apply on Save.
+  It replaces `names.txt`: names set there are carried over once and the file is renamed to
+  `names-old.txt`.
+- A YUNZII keyboard on its cable shows as connected and charging. Over the cable the keyboard does
+  not report a level, so the panel shows "Charging" instead of a percentage.
+- Diagnostics include what a YUNZII keyboard answers on its cable and each controller's address.
+
+### Changed
+- A level that is not live is shown in grey as "Last 40%" and no longer counts for the tray icon or
+  the low battery alert. This covers a DualSense on Bluetooth while its full reports are off, a
+  device on a charger that does not report its level, and any reading older than 10 minutes.
+
+### Fixed
+- A Razer mouse plugged in to charge no longer shows up as a second device. Razer devices are
+  matched by model name, so the cable and the receiver count as one device, and existing
+  duplicates in the last seen list are merged.
+- DualSense controllers are matched by their Bluetooth address, so a controller plugged in by USB
+  to charge stays the same device.
+- A controller level from hours ago was shown as if it were current.
+
 ## [1.5.0] - 2026-11-26
 
 ### Changed
@@ -98,6 +122,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - Rename or hide devices with `names.txt`.
 - Low battery notifications, Start with Windows and diagnostics.
 
+[1.6.0]: https://github.com/MihirSheth25/BatteryTray/releases/tag/v1.6.0
 [1.5.0]: https://github.com/MihirSheth25/BatteryTray/releases/tag/v1.5.0
 [1.4.1]: https://github.com/MihirSheth25/BatteryTray/releases/tag/v1.4.1
 [1.4.0]: https://github.com/MihirSheth25/BatteryTray/releases/tag/v1.4.0

@@ -55,9 +55,11 @@ struct Reading
     int pct = -1;
     bool charging = false, stale = false;
     bool keepLast = false;          // device is there but could not be read: keep the last known value
+    bool guess = false;             // the level shown is the last known one, not a live reading
     FILETIME seenFt = {};           // wall clock time of the last reading
     Kind kind = KOther;
     ULONGLONG seen = 0, ttl = 0;   // GetTickCount64 based
+    ULONGLONG liveAt = 0;          // when the level was last read live
 };
 
 struct RGBA { BYTE r, g, b, a; };
@@ -147,73 +149,13 @@ static std::wstring Hex(const BYTE* b, size_t len, size_t count)
     return s;
 }
 
-// ================================================================== names.txt (rename / hide)
-static std::map<std::wstring, std::wstring> g_names;   // lower-cased key
-static FILETIME g_namesStamp = {};
-
-static std::wstring NamesFile() { return ConfigFolder() + L"\\names.txt"; }
-
-static void EnsureNamesFile()
-{
-    std::wstring p = NamesFile();
-    if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return;
-    WriteFileUtf8(p,
-        L"# Rename or hide devices. One per line:  Name as shown=New name\r\n"
-        L"# Use a dash to hide a device:          Some Device=-\r\n"
-        L"# Two devices with the same name show as \"Name 1\" and \"Name 2\"; rename those exact names.\r\n", false);
-}
-
-static void ReloadNames()
-{
-    std::wstring p = NamesFile();
-    WIN32_FILE_ATTRIBUTE_DATA fa;
-    if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fa)) return;
-    if (CompareFileTime(&fa.ftLastWriteTime, &g_namesStamp) == 0) return;
-    g_namesStamp = fa.ftLastWriteTime;
-    HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
-    std::string data;
-    char buf[4096];
-    DWORD n;
-    while (ReadFile(h, buf, sizeof(buf), &n, nullptr) && n > 0) data.append(buf, n);
-    CloseHandle(h);
-    if (data.size() >= 3 && (BYTE)data[0] == 0xEF && (BYTE)data[1] == 0xBB && (BYTE)data[2] == 0xBF) data.erase(0, 3);
-    std::wstring w = FromUtf8(data);
-    g_names.clear();
-    size_t pos = 0;
-    auto trim = [](std::wstring s) {
-        size_t a = s.find_first_not_of(L" \t\r\n"), b = s.find_last_not_of(L" \t\r\n");
-        return a == std::wstring::npos ? std::wstring() : s.substr(a, b - a + 1);
-    };
-    while (pos <= w.size())
-    {
-        size_t e = w.find(L'\n', pos);
-        std::wstring line = trim(w.substr(pos, e == std::wstring::npos ? std::wstring::npos : e - pos));
-        pos = e == std::wstring::npos ? w.size() + 1 : e + 1;
-        if (line.empty() || line[0] == L'#') continue;
-        size_t eq = line.find(L'=');
-        if (eq == std::wstring::npos || eq == 0) continue;
-        g_names[Lower(trim(line.substr(0, eq)))] = trim(line.substr(eq + 1));
-    }
-}
-
-// returns false when the device should be hidden
-static bool DisplayName(const std::wstring& name, std::wstring& out)
-{
-    ReloadNames();
-    auto it = g_names.find(Lower(name));
-    if (it == g_names.end()) { out = name; return true; }
-    if (it->second == L"-") return false;
-    out = it->second;
-    return true;
-}
-
 // ================================================================== HID enumeration
 struct HidInfo
 {
     std::wstring path, product;
     USHORT vid = 0, pid = 0, page = 0, usage = 0;
     int featLen = 0, inLen = 0;
+    DWORD devInst = 0;
 };
 
 static HANDLE OpenHid(const std::wstring& path, DWORD flags = 0)
@@ -243,7 +185,8 @@ static std::vector<HidInfo> HidEnumerate(F vendorFilter)
         std::vector<BYTE> mem(req);
         auto detail = (SP_DEVICE_INTERFACE_DETAIL_DATA_W*)mem.data();
         detail->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
-        if (!SetupDiGetDeviceInterfaceDetailW(set, &did, detail, req, &req, nullptr)) continue;
+        SP_DEVINFO_DATA dev = { sizeof(dev) };
+        if (!SetupDiGetDeviceInterfaceDetailW(set, &did, detail, req, &req, &dev)) continue;
         std::wstring path = detail->DevicePath;
 
         // cheap VID check from the path before opening anything
@@ -275,6 +218,7 @@ static std::vector<HidInfo> HidEnumerate(F vendorFilter)
             info.usage = caps.Usage;
             info.featLen = caps.FeatureReportByteLength;
             info.inLen = caps.InputReportByteLength;
+            info.devInst = dev.DevInst;
             list.push_back(info);
         }
         CloseHandle(h);
@@ -387,9 +331,12 @@ static bool RazerQuery(HANDLE h, const std::wstring& key, BYTE cmd, BYTE resp[kR
     return false;
 }
 
+// The same mouse shows up with one product id on its receiver and another on its cable, so a Razer device is
+// keyed by its model name. When both answer, the live reading wins (the receiver reports 0 while the mouse is wired).
 static void RazerRead(const std::vector<HidInfo>& all, std::vector<Reading>& out, std::wstring* diag)
 {
-    std::set<std::wstring> done;
+    std::map<std::wstring, Reading> found;
+    std::set<std::wstring> asked;
     for (const HidInfo& info : all)
     {
         if (info.vid != kRazerVid) continue;
@@ -403,35 +350,40 @@ static void RazerRead(const std::vector<HidInfo>& all, std::vector<Reading>& out
             }
             continue;
         }
-        wchar_t keyBuf[32]; swprintf(keyBuf, 32, L"razer:%04X", info.pid);
-        std::wstring key = keyBuf;
-        if (done.count(key)) continue;
+        wchar_t pidBuf[8]; swprintf(pidBuf, 8, L"%04X", info.pid);
+        if (asked.count(pidBuf)) continue;
+        std::wstring name = info.product.empty() ? L"Razer device" : info.product;
+        std::wstring key = L"razer:" + Lower(name);
         HANDLE h = OpenHid(info.path);
         if (h == INVALID_HANDLE_VALUE) continue;
         BYTE bat[kRazerLen], chg[kRazerLen];
-        bool ok = RazerQuery(h, key, 0x80, bat);
-        bool charging = ok && RazerQuery(h, key, 0x84, chg) && chg[10] == 1;
+        bool ok = RazerQuery(h, pidBuf, 0x80, bat);
+        bool charging = ok && RazerQuery(h, pidBuf, 0x84, chg) && chg[10] == 1;
         CloseHandle(h);
         if (diag)
         {
             wchar_t line[300];
-            swprintf(line, 300, L"%04X \"%ls\": %ls\r\n", info.pid, info.product.c_str(), ok ? (L"answer " + Hex(bat, kRazerLen, 12)).c_str() : L"no answer");
+            swprintf(line, 300, L"%04X \"%ls\": %ls%ls\r\n", info.pid, info.product.c_str(), ok ? (L"answer " + Hex(bat, kRazerLen, 12)).c_str() : L"no answer",
+                     charging ? L" (charging)" : L"");
             *diag += line;
             continue;
         }
         if (!ok) continue;
-        done.insert(key);
+        asked.insert(pidBuf);
         Reading r;
         r.key = key;
-        r.name = info.product.empty() ? L"Razer device" : info.product;
+        r.name = name;
         r.charging = charging;
         r.kind = GuessKind(r.name);
         r.ttl = 20 * 60 * 1000;
         int raw = bat[10];
         if (raw == 0 && !charging) { r.pct = -1; r.stale = true; }   // asleep: keep last known value
         else r.pct = (int)std::lround(raw * 100.0 / 255.0);
-        out.push_back(r);
+        auto it = found.find(key);
+        bool better = it == found.end() || (it->second.stale && !r.stale) || (!it->second.charging && r.charging && !r.stale);
+        if (better) found[key] = r;
     }
+    for (auto& kv : found) out.push_back(kv.second);
 }
 
 // ================================================================== source 3: YUNZII 2.4 GHz receiver
@@ -460,8 +412,33 @@ static bool IsYunziiDongle(const HidInfo& i)
     return i.page == 0xFFFF && i.usage == 2 && i.featLen >= 10;
 }
 
+// A YUNZII keyboard on its cable shows up as its own USB keyboard instead of behind the receiver. Over the cable it
+// does not report a level (the YUNZII Driver shows 100% for any wired keyboard), so it is listed as charging.
+static bool IsYunziiWiredKeyboard(const HidInfo& i)
+{
+    if (i.vid != 0x3151 && i.vid != 0x39AB) return false;
+    for (DWORD d : kDongles) if (d == (((DWORD)i.vid << 16) | i.pid)) return false;
+    // 3151 is shared with other brands' keyboards, so the product name has to say YUNZII ("YUNZII RT75 PRO Keyboard")
+    if (i.vid == 0x3151 && Lower(i.product).find(L"yunzii") == std::wstring::npos) return false;
+    return i.page == 0x0001 && i.usage == 0x0006;
+}
+
 static void YunziiRead(const std::vector<HidInfo>& all, std::vector<Reading>& out, std::wstring* diag)
 {
+    bool wired = false;
+    for (const HidInfo& info : all) if (IsYunziiWiredKeyboard(info)) wired = true;
+    if (diag) *diag += std::wstring(L"keyboard on its cable: ") + (wired ? L"yes" : L"no") + L"\r\n";
+    if (wired && !diag)
+    {
+        Reading r;
+        r.key = L"yunzii-kb";
+        r.name = L"YUNZII keyboard";
+        r.kind = KKeyboard;
+        r.ttl = 3 * 60 * 1000;
+        r.charging = true;
+        r.keepLast = true;
+        out.push_back(r);
+    }
     for (const HidInfo& info : all)
     {
         if (!IsYunziiDongle(info)) continue;
@@ -486,11 +463,10 @@ static void YunziiRead(const std::vector<HidInfo>& all, std::vector<Reading>& ou
         CloseHandle(h);
         if (diag || data.empty()) continue;
         int type = data[6];
-        wchar_t tag[16]; swprintf(tag, 16, L"%04X%04X", info.vid, info.pid);
-        if (type == 1 || type == 3)
+        if ((type == 1 || type == 3) && !wired)
         {
             Reading r;
-            r.key = std::wstring(L"yunzii-kb:") + tag;
+            r.key = L"yunzii-kb";   // one key for the receiver and the cable
             r.name = L"YUNZII keyboard";
             r.kind = KKeyboard;
             r.ttl = 20 * 60 * 1000;
@@ -500,13 +476,66 @@ static void YunziiRead(const std::vector<HidInfo>& all, std::vector<Reading>& ou
         if (type == 2 || type == 3)
         {
             Reading r;
-            r.key = std::wstring(L"yunzii-mouse:") + tag;
+            r.key = L"yunzii-mouse";
             r.name = L"YUNZII mouse";
             r.kind = KMouse;
             r.ttl = 20 * 60 * 1000;
             if (data[4] == 0) r.pct = data[2]; else { r.pct = -1; r.stale = true; }
             out.push_back(r);
         }
+    }
+}
+
+// Diagnostics only: what a YUNZII keyboard on its cable says. Listens to its vendor input collection for a moment
+// and asks its vendor feature collection the receiver's status question.
+static void YunziiWiredProbe(const std::vector<HidInfo>& all, std::wstring& diag)
+{
+    for (const HidInfo& info : all)
+    {
+        if (!IsYunziiVendor(info.vid) || IsYunziiDongle(info) || info.page < 0xFF00) continue;
+        wchar_t head[200];
+        swprintf(head, 200, L"%04X %04X page=%04X usage=%04X in=%d feat=%d \"%ls\":", info.vid, info.pid, info.page, info.usage, info.inLen, info.featLen, info.product.c_str());
+        diag += head;
+        if (info.inLen > 0)
+        {
+            HANDLE h = CreateFileW(info.path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+            if (h != INVALID_HANDLE_VALUE)
+            {
+                HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                std::vector<BYTE> buf(info.inLen);
+                int got = 0;
+                for (int i = 0; i < 4 && got < 3; i++)
+                {
+                    OVERLAPPED ov = {};
+                    ov.hEvent = ev;
+                    ResetEvent(ev);
+                    DWORD n = 0;
+                    if (!ReadFile(h, buf.data(), (DWORD)buf.size(), nullptr, &ov) && GetLastError() != ERROR_IO_PENDING) break;
+                    if (WaitForSingleObject(ev, 500) == WAIT_OBJECT_0) GetOverlappedResult(h, &ov, &n, FALSE);
+                    else { CancelIoEx(h, &ov); GetOverlappedResult(h, &ov, &n, TRUE); n = 0; }
+                    if (n > 0) { diag += L" in[" + Hex(buf.data(), n, 12) + L"]"; got++; }
+                }
+                if (!got) diag += L" no input";
+                CloseHandle(ev);
+                CloseHandle(h);
+            }
+            else diag += L" input not readable";
+        }
+        if (info.featLen >= 10)
+        {
+            HANDLE h = OpenHid(info.path);
+            if (h != INVALID_HANDLE_VALUE)
+            {
+                std::vector<BYTE> req(info.featLen), resp(info.featLen);
+                req[1] = 0xF7;
+                bool sent = HidD_SetFeature(h, req.data(), info.featLen) != 0;
+                Sleep(20);
+                bool got = HidD_GetFeature(h, resp.data(), info.featLen) != 0;
+                diag += std::wstring(L" F7 ") + (sent ? L"sent" : L"refused") + (got ? L", answer " + Hex(resp.data(), resp.size(), 12) : std::wstring(L", no answer"));
+                CloseHandle(h);
+            }
+        }
+        diag += L"\r\n";
     }
 }
 
@@ -545,6 +574,58 @@ static int DualSenseStatus(const HidInfo& info, std::wstring& how)
     return result;
 }
 
+// A controller keeps its identity (its Bluetooth address) whether it is on Bluetooth or on a USB cable, so it is not
+// listed twice after being plugged in to charge. Over Bluetooth the address is in the parent device's instance id
+// (BTHENUM\...&A0AB51C0FFEE_C00000000), which needs nothing from the controller. Over USB it is in feature report 09,
+// which is safe to read there (a USB controller always sends its full reports). Never read over Bluetooth.
+static std::map<std::wstring, std::wstring> g_dsIds;
+
+static std::wstring DualSenseId(const HidInfo& info)
+{
+    std::wstring lp = Lower(info.path);
+    auto cached = g_dsIds.find(lp);
+    if (cached != g_dsIds.end()) return cached->second;
+    std::wstring id;
+    DEVINST node = info.devInst;
+    for (int up = 0; up < 3 && id.empty() && node; up++)
+    {
+        wchar_t devId[MAX_DEVICE_ID_LEN] = {};
+        if (CM_Get_Device_IDW(node, devId, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS) break;
+        std::wstring d = Lower(devId);
+        if (d.rfind(L"bthenum\\", 0) == 0)
+        {
+            size_t amp = d.rfind(L'&');
+            if (amp != std::wstring::npos && d.size() >= amp + 13)
+            {
+                std::wstring mac = d.substr(amp + 1, 12);
+                if (mac.find_first_not_of(L"0123456789abcdef") == std::wstring::npos && mac != L"000000000000") id = mac;
+            }
+        }
+        DEVINST parent = 0;
+        if (CM_Get_Parent(&parent, node, 0) != CR_SUCCESS) break;
+        node = parent;
+    }
+    if (id.empty() && lp.find(L"vid_054c") != std::wstring::npos && info.featLen >= 7)
+    {
+        HANDLE h = OpenHid(info.path);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            std::vector<BYTE> buf(info.featLen);
+            buf[0] = 0x09;
+            if (HidD_GetFeature(h, buf.data(), (ULONG)buf.size()))
+            {
+                wchar_t mac[16];
+                swprintf(mac, 16, L"%02x%02x%02x%02x%02x%02x", buf[6], buf[5], buf[4], buf[3], buf[2], buf[1]);
+                if (wcscmp(mac, L"000000000000") != 0) id = mac;
+            }
+            CloseHandle(h);
+        }
+    }
+    if (id.empty()) id = lp;   // fall back to the device path
+    g_dsIds[lp] = id;
+    return id;
+}
+
 static void DualSenseRead(const std::vector<HidInfo>& all, std::vector<Reading>& out, std::wstring* diag)
 {
     for (const HidInfo& info : all)
@@ -552,16 +633,17 @@ static void DualSenseRead(const std::vector<HidInfo>& all, std::vector<Reading>&
         if (!IsDualSense(info)) continue;
         std::wstring how;
         int status = DualSenseStatus(info, how);
+        std::wstring id = DualSenseId(info);
         if (diag)
         {
-            wchar_t line[300];
-            swprintf(line, 300, L"%04X in=%d feat=%d: %ls status=%ls\r\n", info.pid, info.inLen, info.featLen, how.c_str(),
-                     status < 0 ? L"none" : Hex((BYTE*)&status, 1, 1).c_str());
+            wchar_t line[400];
+            swprintf(line, 400, L"%04X in=%d feat=%d id=%ls: %ls status=%ls\r\n", info.pid, info.inLen, info.featLen, id.size() == 12 ? id.c_str() : L"(path)",
+                     how.c_str(), status < 0 ? L"none" : Hex((BYTE*)&status, 1, 1).c_str());
             *diag += line;
             continue;
         }
         Reading r;
-        r.key = L"ds:" + Lower(info.path);
+        r.key = L"ds:" + id;
         r.name = info.pid == 0x0DF2 ? L"DualSense Edge" : L"DualSense";
         r.kind = KController;
         r.ttl = 3 * 60 * 1000;
@@ -652,6 +734,8 @@ static DWORD WINAPI DiagnosticsThread(LPVOID)
     RazerRead(all, dummy, &s);
     s += L"\r\n== YUNZII receiver probes\r\n";
     YunziiRead(all, dummy, &s);
+    s += L"\r\n== YUNZII cable probes\r\n";
+    YunziiWiredProbe(all, s);
     s += L"\r\n== Razer headset probes\r\n";
     HeadsetRead(all, dummy, &s);
     s += L"\r\n== DualSense probes\r\n";
@@ -831,6 +915,8 @@ struct Known   // every device ever seen, kept in %APPDATA%\BatteryTray\devices.
     Kind kind = KOther;
     int pct = -1;
     FILETIME when = {};
+    bool hidden = false;   // left out of the panel, the overlay and the tray icon
+    std::wstring alias;    // name chosen in the Devices window, empty for the device's own name
 };
 
 struct RowHit { RECT rc; std::wstring key; };
@@ -889,7 +975,18 @@ static DWORD WINAPI Worker(LPVOID)
             struct { const wchar_t* k; const wchar_t* n; int p; bool c, st; Kind kind; } demo[] = {
                 { L"d1", L"DeathAdder V4 Pro", 79, false, false, KMouse }, { L"d2", L"YUNZII keyboard", 70, false, true, KKeyboard },
                 { L"d3", L"DualSense", 5, true, false, KController }, { L"d5", L"BlackShark V2 Pro", 60, false, false, KHeadset } };
-            for (auto& d : demo) { Reading r; r.key = d.k; r.name = d.n; r.pct = d.p; r.charging = d.c; r.stale = d.st; r.kind = d.kind; r.ttl = 600000; fresh->push_back(r); }
+            wchar_t mode[4] = {};
+            GetEnvironmentVariableW(L"BATTERYTRAY_DEMO", mode, 4);
+            for (auto& d : demo)
+            {
+                Reading r; r.key = d.k; r.name = d.n; r.pct = d.p; r.charging = d.c; r.stale = d.st; r.kind = d.kind; r.ttl = 600000;
+                if (mode[0] == L'2' && (r.kind == KKeyboard || r.kind == KController))   // levels that cannot be read live
+                {
+                    r.keepLast = true; r.stale = false; r.pct = -1;
+                    r.charging = r.kind == KKeyboard;
+                }
+                fresh->push_back(r);
+            }
         }
         if (!PostMessageW(g_host, WM_RESULTS, btPolled, (LPARAM)fresh)) delete fresh;
         WaitForSingleObject(g_wake, 60000);
@@ -922,6 +1019,18 @@ static void ToggleStartup()
 static std::wstring KnownFile() { return ConfigFolder() + L"\\devices.tsv"; }
 static const ULONGLONG kForgetAfter = 30ULL * 24 * 3600 * 10000000ULL;   // 30 days in FILETIME units
 
+// Keys from before 1.6 named the receiver or cable instead of the device, so a mouse on its cable was listed twice.
+// Returns the current key, or an empty string for an entry that cannot be carried over.
+static std::wstring MigrateKey(const std::wstring& key, const std::wstring& name)
+{
+    if (key.rfind(L"razer:", 0) == 0 && key.size() == 10 && key.find_first_not_of(L"0123456789ABCDEFabcdef", 6) == std::wstring::npos)
+        return L"razer:" + Lower(name);
+    if (key.rfind(L"yunzii-kb:", 0) == 0) return L"yunzii-kb";
+    if (key.rfind(L"yunzii-mouse:", 0) == 0) return L"yunzii-mouse";
+    if (key.rfind(L"ds:\\\\", 0) == 0) return L"";   // DualSense by device path: it comes back keyed by its address
+    return key;
+}
+
 static void LoadKnown()
 {
     HANDLE h = CreateFileW(KnownFile().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -944,13 +1053,23 @@ static void LoadKnown()
         for (;;) { size_t t = line.find(L'\t', a); f.push_back(line.substr(a, t == std::wstring::npos ? std::wstring::npos : t - a)); if (t == std::wstring::npos) break; a = t + 1; }
         if (f.size() < 5 || f[0].empty()) continue;
         Known k;
-        k.key = f[0];
+        k.key = MigrateKey(f[0], f[1]);
+        if (k.key.empty()) { g_knownDirty = true; continue; }
+        if (k.key != f[0]) g_knownDirty = true;
         k.name = f[1];
         k.kind = (Kind)std::max(0, std::min((int)KOther, _wtoi(f[2].c_str())));
         k.pct = _wtoi(f[3].c_str());
         ULONGLONG t = _wcstoui64(f[4].c_str(), nullptr, 10);
         k.when.dwLowDateTime = (DWORD)t;
         k.when.dwHighDateTime = (DWORD)(t >> 32);
+        if (f.size() >= 7) { k.hidden = f[5] == L"1"; k.alias = f[6]; }
+        auto old = g_known.find(k.key);
+        if (old != g_known.end())   // two old entries for the same device: keep the newer one
+        {
+            if (FtToU64(old->second.when) >= t) continue;
+            if (k.alias.empty()) k.alias = old->second.alias;
+            k.hidden = k.hidden || old->second.hidden;
+        }
         g_known[k.key] = k;
     }
 }
@@ -963,7 +1082,8 @@ static void SaveKnown()
     {
         const Known& k = kv.second;
         if (now - FtToU64(k.when) > kForgetAfter) continue;
-        s += k.key + L"\t" + k.name + L"\t" + std::to_wstring((int)k.kind) + L"\t" + std::to_wstring(k.pct) + L"\t" + std::to_wstring(FtToU64(k.when)) + L"\r\n";
+        s += k.key + L"\t" + k.name + L"\t" + std::to_wstring((int)k.kind) + L"\t" + std::to_wstring(k.pct) + L"\t" + std::to_wstring(FtToU64(k.when)) +
+             L"\t" + (k.hidden ? L"1" : L"0") + L"\t" + k.alias + L"\r\n";
     }
     WriteFileUtf8(KnownFile(), s, false);
     g_knownDirty = false;
@@ -980,23 +1100,41 @@ static std::wstring Ago(FILETIME when)
     return std::to_wstring(sec / 86400) + L" d ago";
 }
 
-// Builds the connected and not connected lists with display names. Numbering for devices that share a name
-// ("DualSense 1", "DualSense 2") is worked out over every known device, so a name never changes when one
-// of them disconnects.
+// The name a device shows by default. Numbering for devices that share a name ("DualSense 1", "DualSense 2") is
+// worked out over every known device, so a name never changes when one of them disconnects.
+static std::map<std::wstring, std::wstring> DefaultNames()
+{
+    std::map<std::wstring, std::wstring> out;
+    std::map<std::wstring, int> counts, idx;
+    for (auto& kv : g_known) counts[kv.second.name]++;
+    for (auto& kv : g_known)
+    {
+        std::wstring base = kv.second.name;
+        if (counts[base] > 1) base += L" " + std::to_wstring(++idx[base]);
+        out[kv.first] = base;
+    }
+    return out;
+}
+
+static std::wstring ShownName(const Known& k, const std::map<std::wstring, std::wstring>& defaults)
+{
+    if (!k.alias.empty()) return k.alias;
+    auto it = defaults.find(k.key);
+    return it != defaults.end() ? it->second : k.name;
+}
+
+// Builds the connected and not connected lists with the names to show, leaving hidden devices out.
 static void BuildLists(std::vector<Reading>& on, std::vector<Reading>& off)
 {
     on.clear();
     off.clear();
     ULONGLONG now = FtToU64(NowFt());
-    std::map<std::wstring, int> counts, idx;
-    for (auto& kv : g_known) counts[kv.second.name]++;
+    auto defaults = DefaultNames();
     for (auto& kv : g_known)
     {
         const Known& k = kv.second;
-        std::wstring base = k.name;
-        if (counts[base] > 1) base += L" " + std::to_wstring(++idx[base]);
-        std::wstring shown;
-        if (!DisplayName(base, shown)) continue;
+        if (k.hidden) continue;
+        std::wstring shown = ShownName(k, defaults);
         auto it = g_cache.find(k.key);
         Reading r;
         if (it != g_cache.end()) r = it->second;
@@ -1156,11 +1294,13 @@ static void PaintPanel(HDC target, int w, int h, const std::vector<Reading>& on,
         SetTextColor(mem, dim);
         TextOutW(mem, Px(15), (int)y + Px(10), Glyph(r.kind), 1);
 
-        std::wstring pct = r.pct < 0 ? L"--" : std::to_wstring(r.pct) + L"%";
-        SelectObject(mem, g_fPct);
-        SetTextColor(mem, r.stale || r.pct < 0 ? dim : fg);
+        // a level that is not live: "Charging" on a cable that does not report it, otherwise "Last 15%"
+        std::wstring pct = r.guess ? (r.charging ? std::wstring(L"Charging") : r.pct < 0 ? std::wstring(L"--") : L"Last " + std::to_wstring(r.pct) + L"%")
+                                   : r.pct < 0 ? std::wstring(L"--") : std::to_wstring(r.pct) + L"%";
+        SelectObject(mem, r.guess ? g_fSmall : g_fPct);
+        SetTextColor(mem, r.stale || r.guess || r.pct < 0 ? dim : fg);
         SIZE psz; GetTextExtentPoint32W(mem, pct.c_str(), (int)pct.size(), &psz);
-        TextOutW(mem, right - psz.cx, (int)y + Px(7), pct.c_str(), (int)pct.size());
+        TextOutW(mem, right - psz.cx, (int)y + Px(r.guess ? 9 : 7), pct.c_str(), (int)pct.size());
 
         SelectObject(mem, g_fName);
         SetTextColor(mem, fg);
@@ -1243,7 +1383,7 @@ static void PaintPanel(HDC target, int w, int h, const std::vector<Reading>& on,
         if (r.pct > 0)
         {
             float fw = std::max(bh, bw * r.pct / 100.f);
-            FillAA(c, bx, by, bx + fw, by + bh, LevelColor(r.stale ? -1 : r.pct), [&](float px, float py) { return SdRoundRect(px, py, bx, by, fw, bh, br) <= 0; });
+            FillAA(c, bx, by, bx + fw, by + bh, LevelColor(r.stale || r.guess ? -1 : r.pct), [&](float px, float py) { return SdRoundRect(px, py, bx, by, fw, bh, br) <= 0; });
         }
     }
 
@@ -1830,6 +1970,531 @@ static void OpenSettings()
     SetForegroundWindow(g_settings);
 }
 
+// ================================================================== devices window (rename, hide, forget)
+// Same look as the shortcut window. Names are edited in place with a borderless edit box laid over the field.
+struct DevRow
+{
+    std::wstring key, def, name;   // def: the name the device shows when not renamed
+    Kind kind = KOther;
+    bool connected = false, hidden = false;
+};
+enum { DV_NONE, DV_CLOSE, DV_SAVE, DV_CANCEL, DV_FIELD, DV_EYE, DV_FORGET };
+struct DvHit { int area = DV_NONE, row = -1; bool operator!=(const DvHit& o) const { return area != o.area || row != o.row; } };
+struct DevicesUi
+{
+    std::vector<DevRow> rows;            // connected first, then not connected
+    std::set<std::wstring> forget;       // not connected devices to forget on Save
+    DvHit hover;
+    int editing = -1;                    // row whose name is being edited
+    bool tip = false;
+    HWND edit = nullptr;
+    WNDPROC editProc = nullptr;
+};
+static DevicesUi g_dv;
+static HWND g_devices;
+static HBRUSH g_fieldBrush;
+
+static const int kDvTop = 96, kDvLabel = 28, kDvRow = 46;
+
+static int DvConnectedCount() { int n = 0; for (auto& r : g_dv.rows) n += r.connected; return n; }
+
+static int DvRowTop(int i)
+{
+    int con = DvConnectedCount(), y = kDvTop;
+    if (con) y += kDvLabel;
+    if (i < con) return Px((float)(y + i * kDvRow));
+    y += con * kDvRow + kDvLabel;
+    return Px((float)(y + (i - con) * kDvRow));
+}
+
+static SIZE DevicesSize()
+{
+    int con = DvConnectedCount(), off = (int)g_dv.rows.size() - con;
+    int h = kDvTop;
+    if (g_dv.rows.empty()) h += 40;
+    if (con) h += kDvLabel + con * kDvRow;
+    if (off) h += kDvLabel + off * kDvRow;
+    h += 16 + 32 + 20;
+    return { Px(380), Px((float)h) };
+}
+
+static RECT DvRect(int area, int row, int w, int h)
+{
+    int y = row >= 0 ? DvRowTop(row) : 0;
+    switch (area)
+    {
+    case DV_CLOSE: return CloseRect(w);
+    case DV_SAVE: return { w - Px(20) - Px(184), h - Px(52), w - Px(20) - Px(96), h - Px(20) };
+    case DV_CANCEL: return { w - Px(20) - Px(88), h - Px(52), w - Px(20), h - Px(20) };
+    case DV_FIELD: return { Px(52), y + Px(5), w - Px(20) - Px(74), y + Px(41) };
+    case DV_EYE: return { w - Px(20) - Px(70), y + Px(5), w - Px(20) - Px(36), y + Px(41) };
+    case DV_FORGET: return { w - Px(20) - Px(34), y + Px(5), w - Px(20), y + Px(41) };
+    }
+    return {};
+}
+
+static const wchar_t* DvTipText()
+{
+    if (g_dv.hover.row < 0 || g_dv.hover.row >= (int)g_dv.rows.size()) return L"";
+    const DevRow& r = g_dv.rows[g_dv.hover.row];
+    switch (g_dv.hover.area)
+    {
+    case DV_FIELD: return L"Rename";
+    case DV_EYE: return r.hidden ? L"Show in the panel" : L"Hide from the panel";
+    case DV_FORGET: return L"Forget this device";
+    }
+    return L"";
+}
+
+static void PaintDevices(HDC target, int w, int h)
+{
+    const COLORREF fg = RGB(240, 240, 240), dim = RGB(160, 160, 160), faint = RGB(110, 110, 110);
+    const RGBA bg = { 32, 32, 32, 255 };
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HDC mem = CreateCompatibleDC(target);
+    HBITMAP bmp = CreateDIBSection(target, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HGDIOBJ oldBmp = SelectObject(mem, bmp);
+    Canvas c{ w, h, (DWORD*)bits };
+    for (int i = 0; i < w * h; i++) c.px[i] = 0xFF000000 | (bg.r << 16) | (bg.g << 8) | bg.b;
+
+    auto box = [&](RECT r, float rad, RGBA col) {
+        float x = (float)r.left, y = (float)r.top, bw = (float)(r.right - r.left), bh = (float)(r.bottom - r.top);
+        FillAA(c, x, y, x + bw, y + bh, col, [&](float px, float py) { return SdRoundRect(px, py, x, y, bw, bh, rad) <= 0; });
+    };
+    auto ring = [&](RECT r, float rad, float t, RGBA col) {
+        float x = (float)r.left, y = (float)r.top, bw = (float)(r.right - r.left), bh = (float)(r.bottom - r.top);
+        FillAA(c, x - 1, y - 1, x + bw + 1, y + bh + 1, col, [&](float px, float py) {
+            float d = SdRoundRect(px, py, x, y, bw, bh, rad);
+            return d <= 0 && d > -t;
+        });
+    };
+
+    // tooltip under the hovered icon (measured now, drawn last)
+    const wchar_t* tipText = DvTipText();
+    RECT tipRc = {};
+    if (g_dv.tip && *tipText && g_dv.editing < 0)
+    {
+        HGDIOBJ of = SelectObject(mem, g_fSmall);
+        SIZE ts; GetTextExtentPoint32W(mem, tipText, (int)wcslen(tipText), &ts);
+        SelectObject(mem, of);
+        RECT ic = DvRect(g_dv.hover.area, g_dv.hover.row, w, h);
+        if (g_dv.hover.area == DV_FIELD) ic.left = ic.right - Px(36);
+        tipRc = { ic.right - ts.cx - Px(16), ic.bottom + Px(4), ic.right, ic.bottom + Px(4) + ts.cy + Px(10) };
+    }
+
+    // ---- shapes
+    for (int i = 0; i < (int)g_dv.rows.size(); i++)
+    {
+        const DevRow& r = g_dv.rows[i];
+        RECT f = DvRect(DV_FIELD, i, w, h);
+        box(f, (float)Px(8), r.hidden ? RGBA{ 38, 38, 38, 255 } : RGBA{ 44, 44, 44, 255 });
+        if (g_dv.editing == i) ring(f, (float)Px(8), std::max(1.5f, 1.5f * g_s), LevelColor(100));
+        else if (g_dv.hover.area == DV_FIELD && g_dv.hover.row == i) ring(f, (float)Px(8), std::max(1.f, g_s), RGBA{ 90, 90, 90, 255 });
+        for (int a : { DV_EYE, DV_FORGET })
+        {
+            if (a == DV_FORGET && r.connected) continue;
+            if (g_dv.hover.area == a && g_dv.hover.row == i) box(DvRect(a, i, w, h), (float)Px(6), RGBA{ 50, 50, 50, 255 });
+        }
+    }
+    RECT save = DvRect(DV_SAVE, -1, w, h), cancel = DvRect(DV_CANCEL, -1, w, h);
+    box(save, (float)Px(8), g_dv.hover.area == DV_SAVE ? RGBA{ 255, 255, 255, 255 } : RGBA{ 235, 235, 235, 255 });
+    box(cancel, (float)Px(8), g_dv.hover.area == DV_CANCEL ? RGBA{ 72, 72, 72, 255 } : RGBA{ 56, 56, 56, 255 });
+    if (tipRc.right > tipRc.left) box(tipRc, (float)Px(6), RGBA{ 58, 58, 58, 255 });
+    {
+        RECT cr = CloseRect(w);
+        float ccx = (cr.left + cr.right) / 2.f, ccy = (cr.top + cr.bottom) / 2.f, arm = (float)Px(4.5f), t = std::max(1.4f, 1.6f * g_s) / 2.f;
+        RGBA xc = g_dv.hover.area == DV_CLOSE ? RGBA{ 255, 255, 255, 255 } : RGBA{ 160, 160, 160, 255 };
+        Pt a1 = { ccx - arm, ccy - arm }, b1 = { ccx + arm, ccy + arm }, a2 = { ccx - arm, ccy + arm }, b2 = { ccx + arm, ccy - arm };
+        FillAA(c, ccx - arm - 2, ccy - arm - 2, ccx + arm + 2, ccy + arm + 2, xc, [&](float px, float py) {
+            return SegDist(px, py, a1, b1) <= t || SegDist(px, py, a2, b2) <= t;
+        });
+    }
+    GdiFlush();
+
+    // ---- text
+    SetBkMode(mem, TRANSPARENT);
+    SelectObject(mem, g_fTitle);
+    SetTextColor(mem, fg);
+    TextOutW(mem, Px(20), Px(16), L"Devices", 7);
+    SelectObject(mem, g_fName);
+    SetTextColor(mem, dim);
+    RECT desc = { Px(20), Px(52), w - Px(20), Px(92) };
+    DrawTextW(mem, L"Rename a device, or hide it from the panel, the overlay and the tray icon.", -1, &desc, DT_WORDBREAK | DT_NOPREFIX);
+
+    if (g_dv.rows.empty())
+    {
+        RECT er = { Px(20), Px(kDvTop), w - Px(20), Px(kDvTop + 30) };
+        DrawTextW(mem, L"No devices yet.", -1, &er, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    }
+    int con = DvConnectedCount();
+    SelectObject(mem, g_fSmall);
+    SetTextColor(mem, faint);
+    if (con) TextOutW(mem, Px(20), Px(kDvTop + 8), L"Connected", 9);
+    if ((int)g_dv.rows.size() > con) TextOutW(mem, Px(20), DvRowTop(con) - Px(kDvLabel - 8), L"Not connected", 13);
+
+    for (int i = 0; i < (int)g_dv.rows.size(); i++)
+    {
+        const DevRow& r = g_dv.rows[i];
+        RECT f = DvRect(DV_FIELD, i, w, h);
+        bool muted = r.hidden || !r.connected;
+        SelectObject(mem, g_fGlyph);
+        SetTextColor(mem, r.hidden ? faint : dim);
+        RECT gr = { Px(16), f.top, Px(46), f.bottom };
+        DrawTextW(mem, Glyph(r.kind), 1, &gr, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+
+        RECT pen = { f.right - Px(36), f.top, f.right, f.bottom };
+        if (g_dv.editing != i)
+        {
+            SelectObject(mem, g_fName);
+            SetTextColor(mem, r.hidden ? faint : muted ? dim : fg);
+            RECT tr = { f.left + Px(12), f.top, pen.left, f.bottom };
+            DrawTextW(mem, r.name.c_str(), (int)r.name.size(), &tr, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
+        bool fieldHot = g_dv.hover.area == DV_FIELD && g_dv.hover.row == i;
+        SelectObject(mem, g_fGlyphSm);
+        SetTextColor(mem, g_dv.editing == i ? RGB(48, 209, 88) : fieldHot ? fg : faint);
+        DrawTextW(mem, g_dv.editing == i ? L"\xE73E" : L"\xE70F", 1, &pen, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+
+        RECT eye = DvRect(DV_EYE, i, w, h);
+        bool eyeHot = g_dv.hover.area == DV_EYE && g_dv.hover.row == i;
+        SelectObject(mem, g_fGlyph);
+        SetTextColor(mem, eyeHot ? fg : r.hidden ? faint : dim);
+        DrawTextW(mem, r.hidden ? L"\xED1A" : L"\xE890", 1, &eye, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        if (!r.connected)
+        {
+            RECT tr = DvRect(DV_FORGET, i, w, h);
+            bool hot = g_dv.hover.area == DV_FORGET && g_dv.hover.row == i;
+            SetTextColor(mem, hot ? RGB(255, 105, 97) : dim);
+            DrawTextW(mem, L"\xE74D", 1, &tr, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        }
+    }
+    if (tipRc.right > tipRc.left)
+    {
+        SelectObject(mem, g_fSmall);
+        SetTextColor(mem, fg);
+        DrawTextW(mem, tipText, -1, &tipRc, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+    }
+    SelectObject(mem, g_fName);
+    SetTextColor(mem, RGB(20, 20, 20));
+    DrawTextW(mem, L"Save", -1, &save, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+    SetTextColor(mem, fg);
+    DrawTextW(mem, L"Cancel", -1, &cancel, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+
+    BitBlt(target, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+}
+
+static std::wstring Trim(const std::wstring& s)
+{
+    size_t a = s.find_first_not_of(L" \t\r\n"), b = s.find_last_not_of(L" \t\r\n");
+    return a == std::wstring::npos ? std::wstring() : s.substr(a, b - a + 1);
+}
+
+static void DvEndEdit(bool keep)
+{
+    if (g_dv.editing < 0) return;
+    int i = g_dv.editing;
+    g_dv.editing = -1;
+    if (keep && i < (int)g_dv.rows.size())
+    {
+        wchar_t buf[128] = {};
+        GetWindowTextW(g_dv.edit, buf, 128);
+        std::wstring t = Trim(buf);
+        for (auto& ch : t) if (ch == L'\t') ch = L' ';
+        g_dv.rows[i].name = t.empty() ? g_dv.rows[i].def : t;   // an empty name goes back to the device's own
+    }
+    ShowWindow(g_dv.edit, SW_HIDE);
+    if (g_devices) { SetFocus(g_devices); InvalidateRect(g_devices, nullptr, FALSE); }
+}
+
+static void DvBeginEdit(int i)
+{
+    if (i < 0 || i >= (int)g_dv.rows.size()) return;
+    DvEndEdit(true);
+    RECT rc; GetClientRect(g_devices, &rc);
+    RECT f = DvRect(DV_FIELD, i, rc.right, rc.bottom);
+    HDC dc = GetDC(g_devices);
+    HGDIOBJ of = SelectObject(dc, g_fName);
+    TEXTMETRICW tm; GetTextMetricsW(dc, &tm);
+    SelectObject(dc, of);
+    ReleaseDC(g_devices, dc);
+    int eh = tm.tmHeight + Px(2), top = (f.top + f.bottom - eh) / 2;
+    g_dv.editing = i;
+    g_dv.tip = false;
+    SetWindowTextW(g_dv.edit, g_dv.rows[i].name.c_str());
+    SetWindowPos(g_dv.edit, HWND_TOP, f.left + Px(12), top, f.right - Px(36) - f.left - Px(12), eh, SWP_SHOWWINDOW);
+    SetFocus(g_dv.edit);
+    SendMessageW(g_dv.edit, EM_SETSEL, 0, -1);
+    InvalidateRect(g_devices, nullptr, FALSE);
+}
+
+static LRESULT CALLBACK DvEditProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_GETDLGCODE: return DLGC_WANTALLKEYS | CallWindowProcW(g_dv.editProc, hwnd, msg, wp, lp);
+    case WM_KEYDOWN:
+        if (wp == VK_RETURN) { DvEndEdit(true); return 0; }
+        if (wp == VK_ESCAPE) { DvEndEdit(false); return 0; }
+        if (wp == VK_TAB)
+        {
+            int next = g_dv.editing + ((GetKeyState(VK_SHIFT) & 0x8000) ? -1 : 1);
+            int n = (int)g_dv.rows.size();
+            DvBeginEdit((next + n) % n);
+            return 0;
+        }
+        break;
+    case WM_CHAR:
+        if (wp == VK_RETURN || wp == VK_ESCAPE || wp == VK_TAB) return 0;   // no beep
+        break;
+    case WM_KILLFOCUS:
+        if (g_dv.editing >= 0) DvEndEdit(true);
+        break;
+    }
+    return CallWindowProcW(g_dv.editProc, hwnd, msg, wp, lp);
+}
+
+static void PostRefresh() { PostMessageW(g_host, WM_RESULTS, 0, (LPARAM) new std::vector<Reading>()); }
+
+static void DvSave(HWND hwnd)
+{
+    DvEndEdit(true);
+    for (const DevRow& r : g_dv.rows)
+    {
+        auto it = g_known.find(r.key);
+        if (it == g_known.end()) continue;
+        it->second.alias = r.name == r.def ? L"" : r.name;
+        it->second.hidden = r.hidden;
+    }
+    for (auto& k : g_dv.forget) if (!g_cache.count(k)) g_known.erase(k);
+    SaveKnown();
+    PostRefresh();
+    DestroyWindow(hwnd);
+}
+
+static DvHit DvHitTest(HWND hwnd, POINT p)
+{
+    RECT rc; GetClientRect(hwnd, &rc);
+    DvHit h;
+    for (int a : { DV_CLOSE, DV_SAVE, DV_CANCEL })
+    {
+        RECT r = DvRect(a, -1, rc.right, rc.bottom);
+        if (PtInRect(&r, p)) { h.area = a; return h; }
+    }
+    for (int i = 0; i < (int)g_dv.rows.size(); i++)
+        for (int a : { DV_FIELD, DV_EYE, DV_FORGET })
+        {
+            if (a == DV_FORGET && g_dv.rows[i].connected) continue;
+            RECT r = DvRect(a, i, rc.right, rc.bottom);
+            if (PtInRect(&r, p)) { h.area = a; h.row = i; return h; }
+        }
+    return h;
+}
+
+static void DvResize(HWND hwnd)
+{
+    // keep the window's top edge where it is and grow or shrink downward
+    RECT wr; GetWindowRect(hwnd, &wr);
+    SIZE sz = DevicesSize();
+    SetWindowPos(hwnd, nullptr, wr.left, wr.top, sz.cx, sz.cy, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static LRESULT CALLBACK DevicesProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_CREATE:
+        g_dv.edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 10, 10, hwnd, nullptr, g_inst, nullptr);
+        SendMessageW(g_dv.edit, WM_SETFONT, (WPARAM)g_fName, FALSE);
+        SendMessageW(g_dv.edit, EM_SETLIMITTEXT, 60, 0);
+        SendMessageW(g_dv.edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, 0);
+        g_dv.editProc = (WNDPROC)SetWindowLongPtrW(g_dv.edit, GWLP_WNDPROC, (LONG_PTR)DvEditProc);
+        return 0;
+    case WM_CTLCOLOREDIT:
+        SetTextColor((HDC)wp, RGB(240, 240, 240));
+        SetBkColor((HDC)wp, RGB(44, 44, 44));
+        return (LRESULT)g_fieldBrush;
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(hwnd, &ps);
+        RECT rc; GetClientRect(hwnd, &rc);
+        PaintDevices(dc, rc.right, rc.bottom);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    case WM_NCHITTEST:
+    {
+        POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        ScreenToClient(hwnd, &p);
+        RECT rc; GetClientRect(hwnd, &rc);
+        RECT cr = CloseRect(rc.right);
+        if (p.y < Px(46) && !PtInRect(&cr, p)) return HTCAPTION;
+        return HTCLIENT;
+    }
+    case WM_MOUSEMOVE:
+    {
+        POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        DvHit h = DvHitTest(hwnd, p);
+        if (h != g_dv.hover)
+        {
+            g_dv.hover = h;
+            g_dv.tip = false;
+            KillTimer(hwnd, 1);
+            if (h.row >= 0) SetTimer(hwnd, 1, 450, nullptr);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE, hwnd, 0 };
+        TrackMouseEvent(&t);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        KillTimer(hwnd, 1);
+        if (g_dv.hover.area || g_dv.tip) { g_dv.hover = DvHit(); g_dv.tip = false; InvalidateRect(hwnd, nullptr, FALSE); }
+        return 0;
+    case WM_TIMER:
+        KillTimer(hwnd, 1);
+        if (g_dv.hover.row >= 0) { g_dv.tip = true; InvalidateRect(hwnd, nullptr, FALSE); }
+        return 0;
+    case WM_SETCURSOR:
+        if ((HWND)wp == hwnd && LOWORD(lp) == HTCLIENT)
+        {
+            SetCursor(LoadCursorW(nullptr, g_dv.hover.area == DV_FIELD ? IDC_IBEAM : g_dv.hover.area != DV_NONE ? IDC_HAND : IDC_ARROW));
+            return TRUE;
+        }
+        break;
+    case WM_LBUTTONDOWN:
+    {
+        POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        DvHit h = DvHitTest(hwnd, p);
+        if (h.area == DV_FIELD)
+        {
+            RECT rc; GetClientRect(hwnd, &rc);
+            RECT f = DvRect(DV_FIELD, h.row, rc.right, rc.bottom);
+            if (g_dv.editing == h.row && p.x >= f.right - Px(36)) DvEndEdit(true);   // the check mark
+            else if (g_dv.editing != h.row) DvBeginEdit(h.row);
+            return 0;
+        }
+        DvEndEdit(true);
+        return 0;
+    }
+    case WM_LBUTTONUP:
+    {
+        POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+        DvHit h = DvHitTest(hwnd, p);
+        switch (h.area)
+        {
+        case DV_CLOSE: case DV_CANCEL: DestroyWindow(hwnd); return 0;
+        case DV_SAVE: DvSave(hwnd); return 0;
+        case DV_EYE: g_dv.rows[h.row].hidden = !g_dv.rows[h.row].hidden; g_dv.tip = false; break;
+        case DV_FORGET:
+            g_dv.forget.insert(g_dv.rows[h.row].key);
+            g_dv.rows.erase(g_dv.rows.begin() + h.row);
+            g_dv.hover = DvHit();
+            g_dv.tip = false;
+            DvResize(hwnd);
+            break;
+        }
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE) { DestroyWindow(hwnd); return 0; }
+        if (wp == VK_RETURN) { DvSave(hwnd); return 0; }
+        break;
+    case WM_CLOSE:
+        DestroyWindow(hwnd);
+        return 0;
+    case WM_DESTROY:
+        g_dv.editing = -1;
+        g_dv.edit = nullptr;
+        g_devices = nullptr;
+        TrimMemory();
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void OpenDevices()
+{
+    if (g_devices) { SetForegroundWindow(g_devices); return; }
+    g_dv = DevicesUi();
+    auto defaults = DefaultNames();
+    for (auto& kv : g_known)
+    {
+        DevRow r;
+        r.key = kv.first;
+        r.def = defaults[kv.first];
+        r.name = kv.second.alias.empty() ? r.def : kv.second.alias;
+        r.kind = kv.second.kind == KOther ? GuessKind(r.def) : kv.second.kind;
+        r.connected = g_cache.count(kv.first) > 0;
+        r.hidden = kv.second.hidden;
+        g_dv.rows.push_back(r);
+    }
+    std::stable_sort(g_dv.rows.begin(), g_dv.rows.end(), [](const DevRow& a, const DevRow& b) {
+        if (a.connected != b.connected) return a.connected;
+        if (a.kind != b.kind) return a.kind < b.kind;
+        return _wcsicmp(a.def.c_str(), b.def.c_str()) < 0;
+    });
+    SIZE sz = DevicesSize();
+    MONITORINFO mi = { sizeof(mi) };
+    POINT cur; GetCursorPos(&cur);
+    GetMonitorInfoW(MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST), &mi);
+    int x = (mi.rcWork.left + mi.rcWork.right - sz.cx) / 2, y = (mi.rcWork.top + mi.rcWork.bottom - sz.cy) / 2;
+    g_devices = CreateWindowExW(WS_EX_APPWINDOW, L"BatteryTrayDevices", L"BatteryTray devices", WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX,
+                                x, y, sz.cx, sz.cy, nullptr, nullptr, g_inst, nullptr);
+    int round = 2;
+    DwmSetWindowAttribute(g_devices, 33, &round, sizeof(round));
+    ShowWindow(g_devices, SW_SHOW);
+    SetForegroundWindow(g_devices);
+}
+
+// Names set in names.txt before version 1.6 move into the Devices window once, and the file is set aside.
+static void ImportNamesFile()
+{
+    std::wstring p = ConfigFolder() + L"\\names.txt";
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    std::string data;
+    char buf[4096];
+    DWORD n;
+    while (ReadFile(h, buf, sizeof(buf), &n, nullptr) && n > 0) data.append(buf, n);
+    CloseHandle(h);
+    if (data.size() >= 3 && (BYTE)data[0] == 0xEF && (BYTE)data[1] == 0xBB && (BYTE)data[2] == 0xBF) data.erase(0, 3);
+    std::wstring w = FromUtf8(data);
+    std::map<std::wstring, std::wstring> map;
+    size_t pos = 0;
+    while (pos <= w.size())
+    {
+        size_t e = w.find(L'\n', pos);
+        std::wstring line = Trim(w.substr(pos, e == std::wstring::npos ? std::wstring::npos : e - pos));
+        pos = e == std::wstring::npos ? w.size() + 1 : e + 1;
+        if (line.empty() || line[0] == L'#') continue;
+        size_t eq = line.find(L'=');
+        if (eq == std::wstring::npos || eq == 0) continue;
+        map[Lower(Trim(line.substr(0, eq)))] = Trim(line.substr(eq + 1));
+    }
+    auto defaults = DefaultNames();
+    for (auto& kv : g_known)
+    {
+        auto it = map.find(Lower(defaults[kv.first]));
+        if (it == map.end()) continue;
+        if (it->second == L"-") kv.second.hidden = true;
+        else if (kv.second.alias.empty()) kv.second.alias = it->second;
+        g_knownDirty = true;
+    }
+    MoveFileExW(p.c_str(), (ConfigFolder() + L"\\names-old.txt").c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
 // ================================================================== menus (tray menu, "Forget this device")
 // Drawn like the panel instead of using the Windows menu.
 struct MenuItem
@@ -1880,7 +2545,7 @@ static void BuildTrayMenu()
     st->toggle = true;
     st->on = StartupEnabled();
     add(ID_SHORTCUT, L"\xE765", L"Overlay shortcut")->detail = g_hkEnabled ? ShortcutText(g_hkMods, g_hkVk) : L"Off";
-    add(ID_RENAME, L"\xE8AC", L"Rename or hide devices");
+    add(ID_RENAME, L"\xE772", L"Devices");
     add(ID_DIAG, L"\xE9D9", L"Save diagnostics");
     MenuItem sep; sep.separator = true; g_menuItems.push_back(sep);
     add(ID_EXIT, L"\xE7E8", L"Exit");
@@ -2152,15 +2817,24 @@ static void Apply(std::vector<Reading>& fresh, bool btPolled)
         if (r.keepLast)
         {
             // still connected but its level can't be read right now: keep the last level we know
-            if (it != g_cache.end()) { it->second.seen = now; it->second.seenFt = nowFt; it->second.charging = r.charging; it->second.stale = false; }
+            if (it != g_cache.end())
+            {
+                Reading& c = it->second;
+                c.seen = now; c.seenFt = nowFt; c.charging = r.charging; c.stale = false;
+                // a level read a while ago is no longer shown as live, and neither is one from before a charger went in
+                if (r.charging || now - c.liveAt > 10 * 60 * 1000) c.guess = true;
+            }
             else
             {
+                // not read since it connected: show the level from last time, marked as not live
                 auto k = g_known.find(r.key);
                 r.pct = k != g_known.end() ? k->second.pct : -1;
+                r.guess = true;
                 g_cache[r.key] = r;
             }
             continue;
         }
+        if (!r.stale) r.liveAt = now;
         if (r.stale && it != g_cache.end() && it->second.pct >= 0) { it->second.stale = true; it->second.seen = now; it->second.seenFt = nowFt; continue; }
         if (r.stale && it == g_cache.end())
         {
@@ -2199,10 +2873,11 @@ static void Apply(std::vector<Reading>& fresh, bool btPolled)
     std::wstring tip;
     for (const Reading& r : on)
     {
-        if (!r.stale && r.pct >= 0 && (lowest < 0 || r.pct < lowest)) { lowest = r.pct; lowestCharging = r.charging; }
-        std::wstring part = ShortName(r.name) + L" " + (r.pct < 0 ? L"--" : std::to_wstring(r.pct) + L"%");
+        bool live = !r.stale && !r.guess && r.pct >= 0;
+        if (live && (lowest < 0 || r.pct < lowest)) { lowest = r.pct; lowestCharging = r.charging; }
+        std::wstring part = ShortName(r.name) + L" " + (r.pct < 0 || r.guess ? (r.charging ? std::wstring(L"charging") : std::wstring(L"--")) : std::to_wstring(r.pct) + L"%");
         if (tip.size() + part.size() + 2 < 127) { if (!tip.empty()) tip += L", "; tip += part; }
-        if (!r.stale && r.pct >= 0)
+        if (live)
         {
             if (r.pct <= 15 && !r.charging && !g_warned.count(r.key))
             {
@@ -2262,7 +2937,7 @@ static LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case ID_REFRESH: g_tick = 0; SetEvent(g_wake); break;
         case ID_STARTUP: ToggleStartup(); break;
         case ID_SHORTCUT: OpenSettings(); break;
-        case ID_RENAME: ShellExecuteW(nullptr, L"open", L"notepad.exe", (L"\"" + NamesFile() + L"\"").c_str(), nullptr, SW_SHOWNORMAL); break;
+        case ID_RENAME: OpenDevices(); break;
         case ID_DIAG: { HANDLE t = CreateThread(nullptr, 0, DiagnosticsThread, nullptr, 0, nullptr); if (t) CloseHandle(t); break; }
         case ID_EXIT: DestroyWindow(hwnd); break;
         }
@@ -2312,8 +2987,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     g_fPct = MakeFont(L"Segoe UI", 9.75f, FW_SEMIBOLD);
     g_fGlyph = MakeGlyphFont();
     g_fGlyphSm = MakeGlyphFont(11.f);
-    EnsureNamesFile();
     LoadKnown();
+    ImportNamesFile();
+    if (g_knownDirty) SaveKnown();
     LoadSettings();
 
     HICON appIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
@@ -2350,6 +3026,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
     sc.hIconSm = appIcon;
     sc.lpszClassName = L"BatteryTraySettings";
     RegisterClassExW(&sc);
+    WNDCLASSEXW dc2 = sc;
+    dc2.lpfnWndProc = DevicesProc;
+    dc2.lpszClassName = L"BatteryTrayDevices";
+    RegisterClassExW(&dc2);
+    g_fieldBrush = CreateSolidBrush(RGB(44, 44, 44));
 
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     g_host = CreateWindowExW(0, L"BatteryTrayHost", L"BatteryTray", 0, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
