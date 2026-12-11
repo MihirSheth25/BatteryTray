@@ -17,21 +17,22 @@ directly, so Razer Synapse and the YUNZII Driver do not need to stay open just t
 - **One glance:** the tray icon is an iOS style battery filled to the level of the lowest device,
   green from 50%, yellow from 20% and red below that, with a bolt while that device charges.
 - **Panel:** left click for every device with its level. A green bolt badge marks a device that is
-  charging and a grey moon badge marks one that is asleep. The panel opens above the hidden icons
+  charging and a grey moon badge marks one that is asleep. A level that cannot be read right now is
+  shown in grey as "Last 40%" instead of looking current. The panel opens above the hidden icons
   flyout instead of covering it.
 - **Last seen:** devices that are off or unplugged stay in the panel under "Not connected", in grey,
   with their last level and how long ago they were seen. Right click one to forget it.
-- **Overlay shortcut:** press **Ctrl+Alt+V** to see every level on screen for 5 seconds, even over a
-  game. It never takes focus and clicks go straight through it. Change the shortcut or turn it off
-  from the tray menu.
-- **Low battery alert:** one Windows notification per device at 15%, reset once it is charged again.
-- **Tiny footprint:** a single 410 KB native executable with no runtime. About 2.7 MB private memory
-  and under 1 MB in RAM at rest, with Windows 11 efficiency mode and below normal priority.
-  See [docs/performance.md](docs/performance.md) for how this is measured.
 - **Devices window:** rename a device, hide it from the panel, the overlay and the tray icon, or
   forget one that is gone.
 - **Charging on a cable:** a mouse, keyboard or controller plugged in to charge stays the same device
   in the list, with a bolt badge.
+- **Overlay shortcut:** press **Ctrl+Alt+V** to see every level on screen for 5 seconds, even over a
+  game. It never takes focus and clicks go straight through it. Change the shortcut or turn it off
+  from the tray menu.
+- **Low battery alert:** one Windows notification per device at 15%, reset once it is charged again.
+- **Tiny footprint:** a single native executable under 500 KB with no runtime. About 2.7 MB private memory
+  and under 1 MB in RAM at rest, with Windows 11 efficiency mode and below normal priority.
+  See [docs/performance.md](docs/performance.md) for how this is measured.
 - **Start with Windows** from the tray menu.
 
 ## Screenshots
@@ -54,10 +55,11 @@ directly, so Razer Synapse and the YUNZII Driver do not need to stay open just t
 | Razer wireless mice and keyboards | HyperSpeed receiver or cable | Razer HID power command (class `0x07`, id `0x80`, charging `0x84`) |
 | YUNZII keyboards and mice | 2.4 GHz receiver | Receiver status query (`0xF7` feature report), the same one the YUNZII Driver sends. On its cable the keyboard does not report a level, so it shows as charging. |
 | Razer BlackShark V2 Pro (2020) | HyperSpeed receiver (`1532:0528`) | "Get battery" request as feature report `FF` on the receiver, answered by the headset about 100 ms later |
-| Sony DualSense and DualSense Edge | USB or Bluetooth | Status byte in the controller's input report |
+| Sony DualSense and DualSense Edge | USB or Bluetooth | Status byte in the controller's full input report. Over Bluetooth that report is only on while Steam Input is in use. |
 | Any Bluetooth device | Bluetooth | The battery value Windows keeps for the device |
 
-Tested with a Razer DeathAdder V4 Pro, a YUNZII RT75 Pro and two DualSense controllers.
+Tested with a Razer DeathAdder V4 Pro, a YUNZII RT75 Pro, a Razer BlackShark V2 Pro and two
+DualSense controllers.
 While the BlackShark V2 Pro is on its charger its level is not reliable, so the panel shows the
 last level it had with a charging badge.
 
@@ -82,10 +84,10 @@ To keep the icon visible on the taskbar instead of under the `^` arrow:
 
 ### Overlay shortcut
 
-**Overlay shortcut...** in the tray menu opens a small window, styled like the panel, where the
+**Overlay shortcut** in the tray menu opens a small window, styled like the panel, where the
 shortcut can be turned off with a toggle or changed with the pencil at the end of the field: click it,
-press the new keys (they need Ctrl, Alt or Shift), or click the red X or press Esc to stop. If another app already uses the shortcut you pick,
-BatteryTray says so and keeps the old one. The overlay shows up over borderless and windowed games;
+press the new keys (they need Ctrl, Alt or Shift), or click the red X or press Esc to stop. If
+another app already uses the shortcut you pick, BatteryTray says so and keeps the old one. The overlay shows up over borderless and windowed games;
 games running in exclusive fullscreen draw over everything, including it.
 
 ### Devices
@@ -99,7 +101,7 @@ and the tray icon, and the bin forgets a device that is not connected. Nothing c
 ### Diagnostics
 
 **Save diagnostics** writes `%APPDATA%\BatteryTray\diag.txt` with every HID collection on the PC
-and the raw answer from each Razer, YUNZII and DualSense probe. It is the first thing to check
+and the raw answer from each Razer, YUNZII, BlackShark and DualSense probe. It is the first thing to check
 when a device does not appear.
 
 ## How it works
