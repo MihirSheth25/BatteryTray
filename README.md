@@ -43,8 +43,11 @@ directly, so Razer Synapse and the YUNZII Driver do not need to stay open just t
     <td align="center"><img src="docs/menu.png" alt="Tray menu styled like the panel" width="320"><br><sub>Tray menu</sub></td>
   </tr>
   <tr>
+    <td align="center"><img src="docs/devices.png" alt="Devices window" width="340"><br><sub>Rename, hide or forget devices</sub></td>
     <td align="center"><img src="docs/shortcut.png" alt="Overlay shortcut window" width="380"><br><sub>Overlay shortcut settings</sub></td>
-    <td align="center"><img src="docs/shortcut-recording.png" alt="Recording a new overlay shortcut" width="380"><br><sub>Recording a new shortcut</sub></td>
+  </tr>
+  <tr>
+    <td align="center" colspan="2"><img src="docs/shortcut-recording.png" alt="Recording a new overlay shortcut" width="380"><br><sub>Recording a new shortcut</sub></td>
   </tr>
 </table>
 
